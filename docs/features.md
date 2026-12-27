@@ -6,7 +6,7 @@ Current capabilities and planned improvements.
 |---|---|
 | Parallel HTTP downloads and resume | Verified stable ETag and precise ranges; streaming fallback for non-range responses. |
 | Start/pause/retry/cancel | Individual and global pause/resume; persistent local queue, no auto-start after a restart. |
-| Multiple links | Explicit multiline batch, validation, deduplication, label and destination chooser. |
+| Multiple links | Direct queue paste (Cmd/Ctrl+V), multiline batch, validation, deduplication, label and destination chooser. |
 | File management | Native Finder reveal; search by filename/host/batch; collapsible status/type/batch groups; distinct file icons. |
 | Prioritization | High, normal, low queue order; does not interrupt an active transfer. |
 | Safe downloading | TLS verification, no overwrites, no execution, macOS Launch Services quarantine opt-in. Actual quarantine marking depends on OS and is not yet end-to-end verified. |

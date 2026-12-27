@@ -276,12 +276,12 @@ fn composer(s: &State) -> El {
             },
         ))
         .child(label("Batch label (optional)", 14., 750., INK))
-        .child(input(
-            &s.batch_label,
-            "batch-label",
-            "e.g. Studio assets",
-            |s| &mut s.batch_label,
-        ))
+        .child(
+            input(&s.batch_label, "batch-label", "e.g. Studio assets", |s| {
+                &mut s.batch_label
+            })
+            .min_h(37.),
+        )
         .child(label("Destination", 14., 750., INK))
         .child(
             row()
@@ -837,13 +837,18 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .child(el().size(215., 215.).pixels(&s.empty_art))
             .child(label("Nothing flying yet.", 26., 850., INK))
             .child(label(
-                "Use + Add to queue your first download.",
+                "Paste download links (⌘V) or use + Add.",
                 13.,
                 500.,
                 MUTED,
             ))
     };
     let mut root = col()
+        .on_paste(|s: &mut State, links, tx| {
+            if s.paste_links(links) {
+                tx.focus("url", false);
+            }
+        })
         .w_full()
         .h_full()
         .fill(c(PAPER))
@@ -889,7 +894,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .child(meta(if s.demo {
                 "Preview data"
             } else {
-                "Local downloads"
+                "Paste links · ⌘V"
             })),
     )
 }

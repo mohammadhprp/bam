@@ -257,16 +257,6 @@ impl State {
             return;
         }
         let dir = PathBuf::from(self.compose_dest.text.trim());
-        if !dir.is_absolute() || !dir.is_dir() {
-            self.message = "Choose an existing absolute destination folder".into();
-            return;
-        }
-        let mut reserved = self
-            .jobs
-            .iter()
-            .filter(|j| j.status != Status::Cancelled)
-            .map(|j| j.destination.clone())
-            .collect::<HashSet<_>>();
         let batch = self
             .batch_label
             .text
@@ -274,9 +264,83 @@ impl State {
             .chars()
             .take(80)
             .collect::<String>();
+        if self.enqueue(parsed.urls, dir, batch) {
+            self.url = TextEdit::new("");
+            self.batch_label = TextEdit::new("");
+            self.show_add = false;
+        }
+    }
+
+    /// Called only by Rune's root paste handler (not focused text fields).
+    /// Returns true when the composer needs focus for review.
+    pub fn paste_links(&mut self, text: &str) -> bool {
+        if self.show_add || self.tab == 3 {
+            return false;
+        }
+        let parsed = parse_batch(text, &self.jobs);
+        if parsed.overflow {
+            self.message = "Too many pasted links. Use Add to review batches of up to 64.".into();
+            return false;
+        }
+        if parsed.urls.is_empty() {
+            self.message = if parsed.duplicates > 0 {
+                "No new download links; duplicate links were skipped.".into()
+            } else {
+                "Clipboard has no valid HTTP or HTTPS download links.".into()
+            };
+            return false;
+        }
+        let dir = PathBuf::from(self.destination.text.trim());
+        if parsed.invalid > 0 || parsed.duplicates > 0 || !dir.is_absolute() || !dir.is_dir() {
+            let links = parsed
+                .urls
+                .iter()
+                .map(url::Url::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            // Preserve an unfinished draft from an earlier Cancel; review it together.
+            let draft = if self.url.text.trim().is_empty() {
+                links
+            } else {
+                format!("{}\n{links}", self.url.text.trim_end())
+            };
+            self.open_add();
+            self.url = TextEdit::new(&draft);
+            self.message = if parsed.invalid > 0 || parsed.duplicates > 0 {
+                format!(
+                    "Review links: {} invalid and {} duplicate lines omitted.",
+                    parsed.invalid, parsed.duplicates
+                )
+            } else {
+                "Choose a destination before enqueueing pasted links.".into()
+            };
+            return true;
+        }
+        if self.enqueue(parsed.urls, dir, String::new()) {
+            self.query = TextEdit::new("");
+        }
+        false
+    }
+
+    /// Commit the entire batch before scheduling any transfer.
+    fn enqueue(&mut self, urls: Vec<url::Url>, dir: PathBuf, batch: String) -> bool {
+        if self.store.is_none() {
+            self.message = "Queue storage unavailable; open BAM normally".into();
+            return false;
+        }
+        if !dir.is_absolute() || !dir.is_dir() {
+            self.message = "Choose an existing absolute destination folder".into();
+            return false;
+        }
+        let mut reserved = self
+            .jobs
+            .iter()
+            .filter(|j| j.status != Status::Cancelled)
+            .map(|j| j.destination.clone())
+            .collect::<HashSet<_>>();
         let mut created = Vec::new();
-        let count = parsed.urls.len();
-        for url in parsed.urls {
+        let count = urls.len();
+        for url in urls {
             let name = engine::safe_name(&url);
             let dest = reserve_path(&dir, &name, &mut reserved);
             let id = uuid::Uuid::new_v4().to_string();
@@ -301,18 +365,16 @@ impl State {
             let ids = created.into_iter().collect::<HashSet<_>>();
             self.jobs.retain(|j| !ids.contains(&j.id));
             self.message = "Queue not saved. No downloads started.".into();
-            return;
+            return false;
         }
         self.selected = created.first().cloned();
-        self.url = TextEdit::new("");
-        self.batch_label = TextEdit::new("");
-        self.show_add = false;
         self.tab = 0;
         self.message = format!(
             "{count} download{} added",
             if count == 1 { "" } else { "s" }
         );
         self.schedule();
+        true
     }
     pub fn set_priority(&mut self, id: &str, p: u8) {
         if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
@@ -851,6 +913,80 @@ https://downloads.example.invalid/DaVinci_Resolve.dmg",
 ",
             );
         assert!(parse_batch(&many, &[]).overflow);
+    }
+    #[test]
+    fn queue_paste_directly_saves_valid_links_and_reviews_mixed_input() {
+        let dir = std::env::temp_dir().join(format!("bam-paste-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.destination = TextEdit::new(dir.to_str().unwrap());
+        s.parallel = 0; // Exercise persistence and queueing without starting network workers.
+        assert!(
+            !s.paste_links("https://example.invalid/a.zip?token=1\nhttps://example.invalid/b.zip")
+        );
+        assert_eq!(s.jobs.len(), 2);
+        assert!(s.jobs.iter().all(|j| j.status == Status::Queued));
+        assert!(s.work.is_empty());
+        let saved: Saved =
+            serde_json::from_slice(&fs::read(dir.join("queue.json")).unwrap()).unwrap();
+        assert_eq!(saved.jobs.len(), 2);
+        assert!(!s.show_add);
+        assert!(!s.paste_links("https://example.invalid/a.zip?token=1"));
+        assert_eq!(s.jobs.len(), 2);
+        assert!(s.paste_links("invalid text\nhttps://example.invalid/c.zip"));
+        assert!(s.show_add);
+        assert_eq!(s.url.text, "https://example.invalid/c.zip");
+        assert_eq!(s.jobs.len(), 2);
+        assert!(s.message.contains("1 invalid"));
+        assert!(!s.paste_links("https://example.invalid/d.zip"));
+        assert_eq!(s.jobs.len(), 2);
+        s.show_add = false;
+        s.destination = TextEdit::new(dir.join("missing").to_str().unwrap());
+        assert!(s.paste_links("https://example.invalid/e.zip"));
+        assert_eq!(s.jobs.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_command_paste_routes_to_queue_or_focused_search() {
+        let dir = std::env::temp_dir().join(format!("bam-native-paste-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.destination = TextEdit::new(dir.to_str().unwrap());
+        s.parallel = 0;
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (960., 620.), rune::Env::default());
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent::from(rune::Key::Command('v')));
+        rt.frame(0.1);
+        let reqs = rt.take_paste_requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(rt.complete_paste(
+            reqs[0].id,
+            Some(rune::ClipboardContent::new(
+                "https://example.invalid/native.zip"
+            ))
+        ));
+        rt.frame(0.2);
+        assert_eq!(rt.state.jobs.len(), 1);
+        assert!(rt.state.work.is_empty());
+        rt.update(|_, tx| tx.focus("search", false));
+        rt.frame(0.3);
+        rt.key(rune::KeyEvent::from(rune::Key::Command('v')));
+        rt.frame(0.4);
+        let reqs = rt.take_paste_requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(rt.complete_paste(
+            reqs[0].id,
+            Some(rune::ClipboardContent::new(
+                "https://example.invalid/search.zip"
+            ))
+        ));
+        rt.frame(0.5);
+        assert_eq!(rt.state.jobs.len(), 1);
+        assert_eq!(rt.state.query.text, "https://example.invalid/search.zip");
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn batch_paths_reserve_existing_and_pending_names() {
