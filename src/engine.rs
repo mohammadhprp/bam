@@ -565,6 +565,71 @@ pub fn download_limited<F: Fn(Progress) + Send + Sync>(
         ),
     }
 }
+pub fn download_torrent<F: Fn(Progress) + Send + Sync>(
+    req: Request,
+    control: Arc<AtomicU8>,
+    progress: F,
+    traffic: Arc<crate::traffic::Traffic>,
+    metainfo: &Path,
+    peer: &str,
+    expected: [u8; 20],
+) -> Outcome {
+    let torrent = match crate::torrent::read_metainfo(metainfo) {
+        Ok(t) if t.info_hash() == expected => t,
+        Ok(_) => return Outcome::Failed("Torrent metadata changed; add the file again.".into()),
+        Err(e) => return Outcome::Failed(e.message().into()),
+    };
+    let peer = match crate::torrent::parse_peer(peer) {
+        Ok(p) => p,
+        Err(e) => return Outcome::Failed(e.message().into()),
+    };
+    let dir = match scratch(&req) {
+        Ok(d) => d,
+        Err(_) => return Outcome::Failed("Cannot create private transfer workspace".into()),
+    };
+    let output = dir.join("complete");
+    let file = match opened(&output, false) {
+        Ok(f) => f,
+        Err(_) => return Outcome::Failed("Cannot write temporary destination.".into()),
+    };
+    let result = crate::torrent::transfer(
+        &torrent,
+        peer,
+        file,
+        &control,
+        |n| traffic.acquire(n, &control),
+        |downloaded, total, speed| {
+            progress(Progress {
+                downloaded,
+                total: Some(total),
+                speed,
+            })
+        },
+    );
+    match result {
+        Ok(len) if len == torrent.total => match finalize(&req, &output, &control) {
+            Ok(p) => {
+                let _ = fs::remove_dir_all(&dir);
+                Outcome::Completed(p)
+            }
+            Err(_) if control.load(Ordering::Relaxed) == CANCEL => {
+                let _ = fs::remove_dir_all(&dir);
+                Outcome::Cancelled
+            }
+            Err(_) if control.load(Ordering::Relaxed) == PAUSE => Outcome::Paused,
+            Err(_) => {
+                Outcome::Failed("Cannot publish torrent destination; existing file kept.".into())
+            }
+        },
+        Err(_) if control.load(Ordering::Relaxed) == CANCEL => {
+            let _ = fs::remove_dir_all(&dir);
+            Outcome::Cancelled
+        }
+        Err(_) if control.load(Ordering::Relaxed) == PAUSE => Outcome::Paused,
+        Err(e) => Outcome::Failed(e.message().into()),
+        _ => Outcome::Failed("Torrent length did not match metadata.".into()),
+    }
+}
 pub fn download_verified<F: Fn(Progress) + Send + Sync>(
     req: Request,
     control: Arc<AtomicU8>,

@@ -57,12 +57,27 @@ impl Kind {
 pub fn icon(ext: &str, size: f32) -> El {
     let kind = Kind::from_extension(ext);
     let label = format!("{} file", ext.to_uppercase());
+    let dark = crate::ui::palette_dark();
     canvas_with(move |sz, _| {
         let w = sz[0];
         let h = sz[1];
         let p = |x: f32, y: f32| [x * w, y * h];
-        let ink = Color::srgb(0x171511);
-        let tone = Color::srgb(kind.tone());
+        let ink = Color::srgb(if dark { 0xf6eddb } else { 0x171511 });
+        let tone = if dark {
+            Color::srgb(match kind {
+                Kind::Archive => 0xf0c373,
+                Kind::Disk => 0xc7bba6,
+                Kind::Pdf => 0xf48b86,
+                Kind::Image => 0x8fcdc5,
+                Kind::Video => 0xd1a9ef,
+                Kind::Audio => 0x96cfa1,
+                Kind::Code => 0x91bbef,
+                Kind::Document => 0xa6b9ed,
+                Kind::Other => 0xf6eddb,
+            })
+        } else {
+            Color::srgb(kind.tone())
+        };
         let mut s = Shape::new()
             .stroke(
                 vec![

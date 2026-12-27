@@ -1,5 +1,5 @@
 //! Session-only local control. No TCP listener, automatic start or background
-//! browser access. Commands cross the UI boundary as a bounded channel.
+//! network exposure. Commands cross the UI boundary as a bounded channel.
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
@@ -19,7 +19,6 @@ use std::{
 };
 
 const MAX_FRAME: usize = 16 * 1024;
-const MAX_LINK: usize = 8192;
 const WAIT: Duration = Duration::from_secs(2);
 const SO_TIMEOUT: Duration = Duration::from_millis(500);
 type Result<T> = std::result::Result<T, String>;
@@ -30,7 +29,6 @@ pub enum Command {
     Status,
     PauseAll,
     ResumeAll,
-    ReviewLink { url: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,24 +140,6 @@ fn token_equal(a: &str, b: &str) -> bool {
     a.bytes().zip(b.bytes()).fold(0u8, |x, (l, r)| x | (l ^ r)) == 0
 }
 
-pub fn validate_link(raw: &str) -> Result<String> {
-    if raw.len() > MAX_LINK
-        || raw.is_empty()
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err("A single bounded HTTP(S) link is required".into());
-    }
-    let parsed = url::Url::parse(raw).map_err(|_| "Invalid HTTP(S) link")?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err("Only HTTP(S) links without embedded credentials are accepted".into());
-    }
-    Ok(parsed.into())
-}
-
 fn read_frame(input: &mut impl Read) -> Result<Vec<u8>> {
     let mut len = [0; 4];
     input
@@ -240,13 +220,7 @@ fn handle(stream: &mut UnixStream, token: &str, sender: &mpsc::SyncSender<Pendin
     if !token_equal(&req.token, token) {
         return Reply::error("Authentication failed");
     }
-    let command = match req.command {
-        Command::ReviewLink { url } => match validate_link(&url) {
-            Ok(url) => Command::ReviewLink { url },
-            Err(_) => return Reply::error("Invalid download link"),
-        },
-        command => command,
-    };
+    let command = req.command;
     let (tx, rx) = mpsc::sync_channel(1);
     let expires = Instant::now() + WAIT;
     if sender
@@ -380,64 +354,17 @@ fn call(command: Command) -> Reply {
         .unwrap_or_else(|_| Reply::error("Enable local control in BAM Settings first"))
 }
 
-fn native_host(input: &mut impl Read, output: &mut impl Write) -> Result<()> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct BrowserLink {
-        url: String,
-    }
-    let response = match read_frame(input)
-        .and_then(|bytes| {
-            serde_json::from_slice::<BrowserLink>(&bytes)
-                .map_err(|_| "Invalid browser request".into())
-        })
-        .and_then(|msg| validate_link(&msg.url))
-    {
-        Ok(url) => call(Command::ReviewLink { url }),
-        Err(_) => Reply::error("Invalid download link"),
-    };
-    let data = serde_json::to_vec(&response).map_err(|_| "Invalid response")?;
-    write_frame(output, &data)
-}
-
-/// Call before constructing Rune App, for explicit CLI/native-host modes.
+/// Call before constructing Rune App for explicit local CLI control.
 pub fn dispatch_cli() -> Option<i32> {
     let args: Vec<_> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("--native-host") => Some(
-            if native_host(&mut io::stdin().lock(), &mut io::stdout().lock()).is_ok() {
-                0
-            } else {
-                1
-            },
-        ),
         Some("--control") => {
             let command = match args.get(2).map(String::as_str) {
                 Some("status") => Command::Status,
                 Some("pause-all") => Command::PauseAll,
                 Some("resume-all") => Command::ResumeAll,
-                Some("review") => {
-                    let mut input = String::new();
-                    if io::stdin()
-                        .take(MAX_LINK as u64 + 2)
-                        .read_to_string(&mut input)
-                        .is_err()
-                    {
-                        eprintln!("Invalid download link");
-                        return Some(2);
-                    }
-                    match validate_link(input.trim()) {
-                        Ok(url) => Command::ReviewLink { url },
-                        Err(_) => {
-                            eprintln!("Invalid download link");
-                            return Some(2);
-                        }
-                    }
-                }
                 _ => {
-                    eprintln!(
-                        "Usage: bam --control status|pause-all|resume-all|review (read URL from stdin)"
-                    );
+                    eprintln!("Usage: bam --control status|pause-all|resume-all");
                     return Some(2);
                 }
             };
@@ -500,29 +427,15 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
     #[test]
-    fn malformed_and_credential_links_rejected_without_echo() {
-        for raw in [
-            "file:///etc/passwd",
-            "https://secret@site.test/a",
-            "https://user:pass@site.test/a",
-            "javascript:alert(1)",
-            "https://site.test/a\nhttps://site.test/b",
-        ] {
-            assert!(validate_link(raw).is_err());
-        }
-        assert_eq!(
-            validate_link("https://example.test/file?q=private").unwrap(),
-            "https://example.test/file?q=private"
+    fn rejects_unrecognized_commands_and_oversized_frames() {
+        assert!(
+            serde_json::from_str::<Command>(
+                r#"{"action":"review_link","url":"https://example.invalid"}"#
+            )
+            .is_err()
         );
-        let mut input =
-            Cursor::new([(MAX_FRAME as u32 + 1).to_ne_bytes().to_vec(), vec![1]].concat());
-        assert!(read_frame(&mut input).is_err());
-        let mut output = vec![];
-        let payload = br#"{"url":"https://u:secret@example.test/x"}"#;
-        let mut data = vec![];
-        write_frame(&mut data, payload).unwrap();
-        native_host(&mut Cursor::new(data), &mut output).unwrap();
-        assert!(!String::from_utf8_lossy(&output).contains("secret"));
+        let mut data = Cursor::new(((MAX_FRAME + 1) as u32).to_ne_bytes().to_vec());
+        assert!(read_frame(&mut data).is_err());
     }
     #[test]
     fn private_storage_required() {

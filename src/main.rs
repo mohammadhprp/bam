@@ -3,14 +3,20 @@ mod engine;
 mod files;
 mod ftp;
 mod integration;
+mod local_output;
 mod mirrors;
 mod queue;
 #[cfg(any(test, feature = "blood-kernel"))]
 mod ranking;
+mod removal;
+mod schedule;
 mod segment;
+mod torrent;
 mod traffic;
 mod ui;
+mod video_convert;
 mod workflows;
+mod zip_extract;
 use queue::State;
 use rune::{App, AppSpec, Key, KeyEvent, Tx};
 fn key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
@@ -21,6 +27,10 @@ fn key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Command('q') => {
+            if s.trashing {
+                s.message = "Wait for file removal to finish before quitting.".into();
+                return true;
+            }
             s.stop();
             tx.quit();
             true
@@ -41,7 +51,24 @@ fn main() {
         min_size: Some((860., 580.)),
         ..AppSpec::new("BAM", (960., 620.), State::new, ui::view)
     })
-    .on_close(|s, _| s.stop());
+    .on_close_request(|s, _| {
+        if s.trashing {
+            s.message = "Wait for file removal to finish before closing.".into();
+            rune::CloseResponse::Defer
+        } else {
+            rune::CloseResponse::Close
+        }
+    })
+    .on_quit_request(|s, _| {
+        if s.trashing {
+            s.message = "Wait for file removal to finish before quitting.".into();
+            rune::QuitResponse::Defer
+        } else {
+            rune::QuitResponse::Quit
+        }
+    })
+    .on_close(|s, _| s.stop())
+    .on_quit(|s, _| s.stop());
     let ticker = app.handle();
     std::thread::spawn(move || {
         loop {

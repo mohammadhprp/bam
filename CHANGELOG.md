@@ -14,5 +14,8 @@
 - Related URLs suggest an optional folder; individual filenames and destinations can be edited in batch review.
 - Native right-click actions, dedicated per-download settings, priority and next-start connection picker.
 - Anonymous FTP(S), verified mirror failover, completed-file Quick Look, ZIP metadata and safe local audio conversion.
-- Explicit local control and optional manual browser link review; disabled by default.
+- Explicit local control; disabled by default.
 - Validated experimental Blood queue ranking; keep Rust default.
+- Direct-peer single-file v1 torrent beta, recurring local-time start windows, Comic Paper/Midnight Ink, and confirmation-gated session shutdown.
+- Selected local ZIP extraction and native M4V conversion.
+- Explicit list-only or verified-file removal to macOS Trash; preserve legacy, missing, modified and replaced files.

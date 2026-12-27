@@ -32,8 +32,35 @@ fn state_note(status: Status) -> &'static str {
         Status::Cancelled => "Transfer cancelled; partial data removed.",
     }
 }
+thread_local! { static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub(crate) fn palette_dark() -> bool {
+    DARK.with(std::cell::Cell::get)
+}
+const PRIMARY_FOREGROUND: u32 = 0x13110c;
 fn c(n: u32) -> Color {
-    Color::srgb(n)
+    let value = if palette_dark() {
+        match n {
+            PAPER => 0x201e1b,
+            INK => 0xf6eddb,
+            MUTED => 0xbeb6a5,
+            BORDER => 0x6e6558,
+            RED => 0xf48b86,
+            GREEN => 0x96cfa1,
+            BLUE => 0x91bbef,
+            AMBER => 0xf0c373,
+            YELLOW => 0xffd900,
+            0xffe65a => 0xffe67b,
+            0xffe77a => 0x554526,
+            0xede5cc => 0x39342b,
+            0xf2e5b9 => 0x443a27,
+            0xfffaea => 0x2d2923,
+            0xe4deca => 0x3d3830,
+            _ => n,
+        }
+    } else {
+        n
+    };
+    Color::srgb(value)
 }
 fn label(s: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
     text(s.into())
@@ -68,7 +95,12 @@ fn button(s: &str, primary: bool, f: impl Fn(&mut State) + 'static) -> El {
         .hover_fill(c(if primary { 0xffe65a } else { 0xede5cc }))
         .role("button")
         .focusable(true)
-        .child(label(s, 13., 750., INK))
+        .child(label(
+            s,
+            13.,
+            750.,
+            if primary { PRIMARY_FOREGROUND } else { INK },
+        ))
         .on_press(f)
 }
 fn input(
@@ -191,16 +223,19 @@ fn file_menu(j: &Job) -> rune::PopupMenu {
             .separator()
             .item(PopupItem::new("cancel", "Cancel transfer"));
     }
-    menu
+    menu.separator()
+        .item(PopupItem::new("remove", "Remove download…"))
 }
 fn file_action(s: &mut State, id: &str, action: &str) {
     match action {
         "pause" => s.pause(id),
         "resume" => s.resume(id),
         "cancel" => s.cancel(id),
+        "remove" => s.request_remove(id),
         "reveal" => s.reveal(id),
         "details" => {
             s.selected = Some(id.into());
+            s.remove_target = None;
             s.details = true;
             s.tab = 0;
             s.show_add = false;
@@ -334,6 +369,7 @@ fn receipt(j: &Job, selected: bool) -> El {
         })
         .on_press(move |s: &mut State| {
             s.selected = Some(id.clone());
+            s.remove_target = None;
             s.details = false;
             s.tab = 0;
         })
@@ -363,7 +399,110 @@ fn group(title: &str, jobs: Vec<&Job>, s: &State) -> El {
     }
     g
 }
+fn torrent_composer(s: &State) -> El {
+    let choose_file = row()
+        .h(37.)
+        .min_h(37.)
+        .px(12.)
+        .center()
+        .radius(6.)
+        .border(1., c(BORDER))
+        .hover_fill(c(0xede5cc))
+        .child(label("Choose .torrent…", 13., 700., INK))
+        .role("button")
+        .focusable(true)
+        .on_press(|_: &mut State, tx: &mut rune::Tx| {
+            let options = rune::FileDialogOptions {
+                title: "Select a local torrent".into(),
+                ..Default::default()
+            }
+            .filter("Torrent metadata", &["torrent"]);
+            tx.open_file(options, |s: &mut State, result, _| {
+                if let Ok(Some(path)) = result {
+                    s.select_torrent(path);
+                }
+            });
+        });
+    let choose_dir = row()
+        .h(37.)
+        .min_h(37.)
+        .px(12.)
+        .center()
+        .radius(6.)
+        .border(1., c(BORDER))
+        .hover_fill(c(0xede5cc))
+        .child(label("Choose…", 13., 700., INK))
+        .role("button")
+        .focusable(true)
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            let options = rune::FileDialogOptions {
+                title: "Download destination".into(),
+                directory: Some(std::path::PathBuf::from(&s.compose_dest.text)),
+                ..Default::default()
+            };
+            tx.open_folder(options, |s: &mut State, result, _| {
+                if let Ok(Some(path)) = result {
+                    s.compose_dest = rune::TextEdit::new(path.to_string_lossy().as_ref());
+                }
+            });
+        });
+    let mut body=col().grow(1.).min_w(0.).min_h(0.).padding(18.).gap(11.).scroll(ScrollSpec{stick_bottom:false})
+        .child(row().items_center().gap(8.).child(label("Direct peer torrent",27.,850.,INK)).child(space())
+            .child(button("Back to links",false,|s|s.torrent_mode=false)))
+        .child(bold_rule())
+        .child(label("Beta · single-file v1 torrent",14.,800.,INK))
+        .child(label("Choose an existing .torrent and enter a trusted complete seeder's numeric address. No tracker, DHT, magnets, peer discovery or uploads.",12.,550.,MUTED).wrap())
+        .child(row().items_center().gap(8.)
+            .child(label(s.torrent_file.as_ref().and_then(|(p,_)|p.file_name()).and_then(|n|n.to_str()).unwrap_or("No torrent selected"),13.,700.,INK).grow(1.).truncate())
+            .child(choose_file));
+    if let Some((_, meta)) = &s.torrent_file {
+        body = body
+            .child(label(
+                format!(
+                    "{} · {} piece hashes in metadata",
+                    bytes(meta.total),
+                    meta.piece_count()
+                ),
+                12.,
+                600.,
+                MUTED,
+            ))
+            .child(label("Filename", 13., 750., INK))
+            .child(input(
+                &s.torrent_name,
+                "torrent-name",
+                "Output filename",
+                |s| &mut s.torrent_name,
+            ));
+    }
+    body=body.child(label("Trusted seeder address",13.,750.,INK))
+        .child(input(&s.torrent_peer,"torrent-peer","192.0.2.10:6881",|s|&mut s.torrent_peer))
+        .child(label("Destination",13.,750.,INK))
+        .child(row().items_center().gap(8.).child(input(&s.compose_dest,"torrent-destination","Existing absolute folder",|s|&mut s.compose_dest).grow(1.)).child(choose_dir))
+        .child(label("Direct TCP exposes your network address to the seeder. Piece integrity does not authenticate the publisher.",12.,600.,MUTED).wrap());
+    let valid = s.torrent_file.is_some()
+        && crate::torrent::parse_peer(&s.torrent_peer.text).is_ok()
+        && crate::batch_suggestion::validate_name(&s.torrent_name.text).is_ok();
+    col()
+        .grow(1.)
+        .min_w(0.)
+        .min_h(0.)
+        .child(body)
+        .child(rule())
+        .child(col().padding(10.).child(if valid {
+            button("Enqueue direct-peer download", true, State::add_torrent)
+        } else {
+            el().h(35.)
+                .center()
+                .radius(6.)
+                .fill(c(0xe4deca))
+                .child(label("Choose a torrent and trusted peer", 13., 650., MUTED))
+        }))
+}
 fn composer(s: &State) -> El {
+    if s.torrent_mode {
+        return torrent_composer(s);
+    }
     let p = s.batch_preview();
     let count = p.urls.len();
     let mirror_valid = if s.mirror_mode {
@@ -423,6 +562,7 @@ fn composer(s: &State) -> El {
         .child(
             row()
                 .items_center()
+                .gap(7.)
                 .child(label(
                     if s.mirror_mode {
                         "Verified mirror set"
@@ -447,6 +587,11 @@ fn composer(s: &State) -> El {
                         s.editing_file = None;
                     },
                 ))
+                .child(button("Torrent", false, |s| {
+                    s.torrent_mode = true;
+                    s.mirror_mode = false;
+                    s.review_files = false;
+                }))
                 .child(button("Cancel", false, |s| s.show_add = false)),
         )
         .child(bold_rule())
@@ -813,11 +958,13 @@ fn blocks(j: &Job) -> El {
 }
 fn spark(points: Vec<f64>) -> El {
     let peak = points.iter().copied().fold(0., f64::max).max(1.);
+    let ink = c(INK);
+    let yellow = c(YELLOW);
     canvas_with(move |sz, _| {
         let w = sz[0].max(4.);
         let h = sz[1].max(6.);
         let mut shape =
-            Shape::new().stroke(vec![[2., 2.], [2., h - 2.], [w - 2., h - 2.]], 1., c(INK));
+            Shape::new().stroke(vec![[2., 2.], [2., h - 2.], [w - 2., h - 2.]], 1., ink);
         if points.len() > 1 {
             let xy = points
                 .iter()
@@ -832,7 +979,7 @@ fn spark(points: Vec<f64>) -> El {
             let mut area = vec![[2., h - 2.]];
             area.extend(xy.iter().copied());
             area.push([w - 2., h - 2.]);
-            shape = shape.fill(area, c(YELLOW)).stroke(xy, 2.4, c(INK));
+            shape = shape.fill(area, yellow).stroke(xy, 2.4, ink);
         }
         shape
     })
@@ -975,7 +1122,55 @@ fn download_settings(s: &State, j: &Job) -> El {
             .child(rule())
             .child(button("Cancel transfer", false, move |s| s.cancel(&id)));
     }
+    let remove_id = j.id.clone();
+    body = body
+        .child(rule())
+        .child(button("Remove download…", false, move |s| {
+            s.request_remove(&remove_id)
+        }));
     body
+}
+fn removal_confirmation(s: &State, j: &Job) -> El {
+    let busy = s.remove_is_busy(&j.id)
+        || matches!(
+            j.status,
+            Status::Downloading | Status::Pausing | Status::Cancelling
+        );
+    let verified = j.status == Status::Completed
+        && j.identity
+            .as_ref()
+            .is_some_and(|identity| identity.verify(&j.destination).is_ok());
+    let pause_id = j.id.clone();
+    let mut out=col().grow(1.).min_w(0.).min_h(0.).padding(22.).gap(14.).scroll(ScrollSpec {stick_bottom:false})
+        .child(row().items_center().gap(8.).child(label("Remove download?",27.,850.,INK)).child(space()).child(button("Cancel",false,|s|s.remove_target=None).disabled(s.trashing)))
+        .child(bold_rule())
+        .child(row().items_center().gap(12.).child(icon(&file_ext(j),50.))
+            .child(col().grow(1.).min_w(0.).gap(4.).child(label(j.name(),19.,800.,INK).truncate())
+                .child(label(j.status.label(),13.,750.,state_color(j.status)))))
+        .child(rule())
+        .child(label("Choose what to keep",16.,800.,INK))
+        .child(label("Remove from BAM only",14.,800.,INK))
+        .child(label("Removes the queue or history entry. Your completed file and any partial data remain on disk.",12.,550.,MUTED).wrap())
+        .child(if busy {el().h(35.).center().radius(6.).fill(c(0xe4deca)).child(label("Wait for transfer to stop",13.,650.,MUTED))} else {button("Remove from BAM",false,|s|s.remove_download(false))})
+        .child(rule())
+        .child(label("Remove with file",14.,800.,INK))
+        .child(label(if verified {"Moves the original verified completed file to macOS Trash, then removes its entry. You can recover the file manually from Trash."} else {"Missing, old, partial or replaced files are not eligible for Trash. To discard an incomplete transfer's BAM partial data, cancel that transfer before removing its list entry."},12.,550.,MUTED).wrap())
+        .child(if busy||!verified {el().h(35.).center().radius(6.).fill(c(0xe4deca)).child(label("Move file to Trash & remove · unavailable",13.,650.,MUTED))} else {button("Move file to Trash & remove",false,|s|s.remove_download(true))});
+    if busy {
+        out = out.child(rule()).child(
+            label(
+                "Stop active work before removing this download.",
+                12.,
+                750.,
+                AMBER,
+            )
+            .wrap(),
+        );
+        if matches!(j.status, Status::Downloading | Status::Queued) {
+            out = out.child(button("Pause transfer", true, move |s| s.pause(&pause_id)));
+        }
+    }
+    out
 }
 fn inspector(s: &State, j: &Job) -> El {
     if s.details {
@@ -1147,8 +1342,12 @@ fn inspector(s: &State, j: &Job) -> El {
                 .child(space())
                 .child(
                     label(
-                        if j.status == Status::Queued && s.hold_remaining() > 0 {
+                        if j.status == Status::Queued
+                            && (s.hold_remaining() > 0 || !s.window_open())
+                        {
                             "Waiting for scheduled start."
+                        } else if j.status == Status::Paused && j.torrent.is_some() {
+                            "Direct-peer torrent restarts on resume."
                         } else if j.status == Status::Paused && j.mirror.is_some() {
                             "Verified mirror set restarts on resume."
                         } else if j.status == Status::Paused
@@ -1224,6 +1423,14 @@ fn inspector(s: &State, j: &Job) -> El {
             );
             any = true;
         }
+        if crate::video_convert::can_convert_video(&j.destination) {
+            let id = j.id.clone();
+            tools = tools.child(
+                button("Make 720p M4V", false, move |s| s.video_workflow(&id))
+                    .disabled(s.workflow_busy()),
+            );
+            any = true;
+        }
         if s.workflow_busy() {
             tools = tools.child(button("Cancel local task", false, State::cancel_workflow));
             any = true;
@@ -1262,8 +1469,52 @@ fn inspector(s: &State, j: &Job) -> El {
                         )
                         .wrap(),
                     )
-                    .child(meta("Metadata only; no extraction or content validation."));
-                for entry in &summary.entries {
+                    .child(meta(
+                        "Inspect directory metadata, then select a safe individual member.",
+                    ));
+                if let Some((selected, member)) = &s.extract_selection {
+                    if selected == &j.id {
+                        let id = j.id.clone();
+                        content = content.child(
+                            col()
+                                .gap(7.)
+                                .padding(10.)
+                                .border(1., c(BORDER))
+                                .radius(6.)
+                                .child(label("Confirm extraction", 14., 800., INK))
+                                .child(label(member.name.clone(), 12., 650., MUTED).wrap())
+                                .child(
+                                    label(
+                                        format!(
+                                            "New sibling file: {} · {}",
+                                            member.filename,
+                                            bytes(member.uncompressed)
+                                        ),
+                                        12.,
+                                        600.,
+                                        INK,
+                                    )
+                                    .wrap(),
+                                )
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(8.)
+                                        .child(button("Cancel", false, |s| {
+                                            s.extract_selection = None
+                                        }))
+                                        .child(
+                                            button("Extract this file", true, move |s| {
+                                                s.extract_member(&id)
+                                            })
+                                            .disabled(s.workflow_busy()),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+                for (index, entry) in summary.entries.iter().enumerate() {
+                    let id = j.id.clone();
                     content = content.child(
                         row()
                             .items_center()
@@ -1282,7 +1533,16 @@ fn inspector(s: &State, j: &Job) -> El {
                                 "Folder".into()
                             } else {
                                 bytes(entry.uncompressed)
-                            })),
+                            }))
+                            .child(
+                                button("Select", false, move |s| s.prepare_member(&id, index))
+                                    .disabled(
+                                        entry.directory
+                                            || entry.encrypted
+                                            || entry.unsafe_path
+                                            || s.workflow_busy(),
+                                    ),
+                            ),
                     );
                 }
                 if summary.count > summary.entries.len() {
@@ -1375,11 +1635,35 @@ fn settings(s: &State) -> El {
             .child(button("In 24 hours", false, |s| s.hold_starts(1440))))
         .child(label("Active transfers are unaffected. BAM must stay open; restart never starts transfers automatically.", 12., 500., MUTED).wrap())
         .child(rule())
-        .child(label("Local control & browser handoff", 15., 800., INK))
+        .child(label("Daily start window", 15., 800., INK))
+        .child(label(if s.daily_window.is_some() {
+            if s.window_open() {"Enabled · starts allowed now"} else {"Enabled · new starts held"}
+        } else {"Disabled · no recurring restriction"},12.,650.,MUTED))
+        .child(row().items_center().gap(8.)
+            .child(meta("From"))
+            .child(input(&s.window_start,"window-start","22:00",|s|&mut s.window_start).w(80.))
+            .child(meta("To"))
+            .child(input(&s.window_end,"window-end","06:00",|s|&mut s.window_end).w(80.))
+            .child(button("Enable / update",s.daily_window.is_some(),|s|s.apply_daily_window(true)))
+            .child(button("Disable",false,|s|s.apply_daily_window(false)).disabled(s.daily_window.is_none())))
+        .child(label("Local time, including overnight windows. Starts only while BAM is open; active files continue.",12.,500.,MUTED).wrap())
+        .child(rule())
+        .child(label("Appearance",15.,800.,INK))
+        .child(row().gap(8.).items_center()
+            .child(button("Comic paper",!s.dark_theme,|s|s.set_theme(false)))
+            .child(button("Midnight ink",s.dark_theme,|s|s.set_theme(true))))
+        .child(rule())
+        .child(label("After downloads finish",15.,800.,INK))
+        .child(row().items_center().gap(8.)
+            .child(label(if s.shutdown_armed||s.shutdown_ready {"Shutdown confirmation armed"} else {"No power action"},13.,650.,MUTED).grow(1.).wrap())
+            .child(button(if s.shutdown_armed||s.shutdown_ready {"Cancel"} else {"Ask to shut down"},false,State::arm_shutdown)))
+        .child(label("Session only. BAM still asks for confirmation after successful completion; no forced shutdown.",12.,500.,MUTED).wrap())
+        .child(rule())
+        .child(label("Local control", 15., 800., INK))
         .child(row().items_center().gap(10.)
             .child(label(if s.local_control_enabled() { "Enabled for this session" } else { "Off · same Mac account only" }, 13., 650., MUTED).grow(1.).wrap())
             .child(button(if s.local_control_enabled() { "Disable" } else { "Enable this session" }, false, State::toggle_local_control)))
-        .child(label("No network listener. Browser links open for review; installing the optional extension is manual.", 12., 500., MUTED).wrap())
+        .child(label("No network listener. Same-account CLI can read totals, pause or resume.", 12., 500., MUTED).wrap())
         .child(button("Save", true, |s| {
             if s.save() {
                 s.message = "Settings saved".into()
@@ -1387,12 +1671,14 @@ fn settings(s: &State) -> El {
         }))
 }
 fn halftone() -> El {
-    canvas_with(|sz, _| {
+    let accent = c(YELLOW);
+    let ink = Color::srgb(if palette_dark() { 0x171511 } else { INK });
+    canvas_with(move |sz, _| {
         let w = sz[0];
         let h = sz[1];
         let mut shape = Shape::new().fill(
             vec![[w * 0.28, 0.], [w, 0.], [w - 14., h], [w * 0.14, h]],
-            c(YELLOW),
+            accent,
         );
         for i in 0..38 {
             for k in 0..3 {
@@ -1406,7 +1692,7 @@ fn halftone() -> El {
                             [x + r * a.cos(), y + r * a.sin()]
                         })
                         .collect::<Vec<_>>(),
-                    c(INK),
+                    ink,
                 );
             }
         }
@@ -1416,6 +1702,7 @@ fn halftone() -> El {
     .h(20.)
 }
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
+    DARK.with(|v| v.set(s.dark_theme));
     let active = s
         .jobs
         .iter()
@@ -1454,6 +1741,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(
             button("⚙", false, |s| {
                 s.show_add = false;
+                s.remove_target = None;
                 s.tab = if s.tab == 3 { 0 } else { 3 };
             })
             .label("Settings"),
@@ -1583,7 +1871,13 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         .as_ref()
         .and_then(|id| s.jobs.iter().find(|j| &j.id == id && s.matches_query(j)))
         .or_else(|| s.jobs.iter().find(|j| s.matches_query(j)));
-    let right = if s.show_add {
+    let removal = s
+        .remove_target
+        .as_ref()
+        .and_then(|id| s.jobs.iter().find(|j| &j.id == id));
+    let right = if let Some(j) = removal {
+        removal_confirmation(s, j)
+    } else if s.show_add {
         composer(s)
     } else if s.tab == 3 {
         settings(s)
@@ -1629,6 +1923,27 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
                 .child(el().w(1.).h_full().fill(c(INK)))
                 .child(right),
         );
+    if s.shutdown_ready {
+        root = root.child(
+            row()
+                .items_center()
+                .gap(8.)
+                .padding(9.)
+                .border(1., c(AMBER))
+                .child(
+                    label(
+                        "Watched downloads finished. Request macOS shutdown?",
+                        13.,
+                        750.,
+                        INK,
+                    )
+                    .grow(1.)
+                    .wrap(),
+                )
+                .child(button("Cancel", false, State::cancel_shutdown))
+                .child(button("Shut down…", true, State::request_shutdown)),
+        );
+    }
     if !s.message.is_empty() {
         root = root.child(
             label(

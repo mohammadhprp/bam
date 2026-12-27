@@ -26,9 +26,9 @@ Use third-party dependencies only when their licenses and maintenance fit the pr
 
 ## Verification
 
-Use synthetic loopback servers for protocol tests and compare every output byte; exercise
+Use synthetic loopback servers and test only owned files for protocol tests and compare every output byte; exercise
 range mismatches, no-range fallback, changed validators, interrupted transfers, shared
-bandwidth limits and no-overwrite behavior. Test persistence, delayed starts, verified mirrors, anonymous FTP, safe local file tools and authenticated local control with temporary directories. Run `node browser/tests/chromium.test.cjs` for the mocked explicit menu handoff; never install the extension or native host automatically. For UI changes, render actual native demo/replay screenshots at
+bandwidth limits and no-overwrite behavior. Test persistence, delayed starts, verified mirrors, anonymous FTP, explicit direct-peer torrent, safe local file tools, authenticated local control and guarded Trash with temporary directories. For UI changes, render actual native demo/replay screenshots at
 compact and wide sizes; never include real download history. Benchmarks must disclose
 their workload and compare against a reference implementation; do not claim network
 speedups from synthetic caps as guaranteed Internet performance.

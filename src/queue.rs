@@ -46,6 +46,12 @@ pub struct MirrorConfig {
     pub sha256: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
+pub struct TorrentConfig {
+    pub metainfo: PathBuf,
+    pub peer: String,
+    pub info_hash: [u8; 20],
+}
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
     #[serde(default)]
@@ -55,7 +61,11 @@ pub struct Job {
     #[serde(default)]
     pub mirror: Option<MirrorConfig>,
     #[serde(default)]
+    pub torrent: Option<TorrentConfig>,
+    #[serde(default)]
     pub connections: Option<usize>,
+    #[serde(default)]
+    pub identity: Option<crate::removal::FileIdentity>,
     pub url: String,
     pub destination: PathBuf,
     pub status: Status,
@@ -76,6 +86,9 @@ impl Job {
             .unwrap_or("download")
     }
     pub fn host(&self) -> String {
+        if let Some(t) = &self.torrent {
+            return format!("Direct peer · {}", t.peer);
+        }
         url::Url::parse(&self.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_owned))
@@ -103,15 +116,27 @@ struct Saved {
     bandwidth: u64,
     #[serde(default)]
     start_after: u64,
+    #[serde(default)]
+    daily_window: Option<crate::schedule::DailyWindow>,
+    #[serde(default)]
+    dark_theme: bool,
+}
+struct FinishedWork {
+    outcome: Outcome,
+    identity: Option<crate::removal::FileIdentity>,
 }
 struct Work {
     control: Arc<AtomicU8>,
     latest: Arc<Mutex<Option<Progress>>>,
-    result: mpsc::Receiver<Outcome>,
+    result: mpsc::Receiver<FinishedWork>,
 }
 enum WorkflowResult {
     Archive(Result<crate::workflows::ArchiveSummary, crate::workflows::WorkflowError>),
     Conversion(Result<PathBuf, crate::workflows::WorkflowError>),
+    Video(Result<PathBuf, crate::video_convert::VideoError>),
+    Member(Result<crate::zip_extract::Member, crate::zip_extract::ExtractError>),
+    Extract(Result<PathBuf, crate::zip_extract::ExtractError>),
+    Trash(Result<(), String>),
 }
 struct WorkflowTask {
     id: String,
@@ -130,6 +155,10 @@ pub struct State {
     pub batch_label: TextEdit,
     pub mirror_mode: bool,
     pub mirror_sha: TextEdit,
+    pub torrent_mode: bool,
+    pub torrent_file: Option<(PathBuf, crate::torrent::Torrent)>,
+    pub torrent_peer: TextEdit,
+    pub torrent_name: TextEdit,
     pub batch_folder: Option<String>,
     pub file_drafts: HashMap<String, FileDraft>,
     pub editing_file: Option<String>,
@@ -139,6 +168,9 @@ pub struct State {
     pub collapsed: HashSet<String>,
     pub details: bool,
     pub archive_summary: Option<(String, crate::workflows::ArchiveSummary)>,
+    pub extract_selection: Option<(String, crate::zip_extract::Member)>,
+    pub remove_target: Option<String>,
+    pub trashing: bool,
     workflow: Option<WorkflowTask>,
     local_control: Option<crate::integration::Control>,
     pub demo: bool,
@@ -159,6 +191,14 @@ pub struct State {
     pub parallel: usize,
     pub bandwidth: u64,
     pub start_after: u64,
+    pub daily_window: Option<crate::schedule::DailyWindow>,
+    pub window_start: TextEdit,
+    pub window_end: TextEdit,
+    pub dark_theme: bool,
+    window_was_open: bool,
+    pub shutdown_armed: bool,
+    pub shutdown_ready: bool,
+    shutdown_jobs: HashSet<String>,
     hold_bucket: u64,
     traffic: Arc<crate::traffic::Traffic>,
     work: HashMap<String, Work>,
@@ -189,7 +229,16 @@ impl State {
             .and_then(|p| fs::read(p).ok())
             .and_then(|b| serde_json::from_slice::<Saved>(&b).ok());
         let default = home().join("Downloads");
-        let (mut jobs, destination, segments, parallel, bandwidth, start_after) = saved
+        let (
+            mut jobs,
+            destination,
+            segments,
+            parallel,
+            bandwidth,
+            start_after,
+            daily_window,
+            dark_theme,
+        ) = saved
             .map(|s| {
                 (
                     s.jobs,
@@ -202,9 +251,11 @@ impl State {
                         0
                     },
                     s.start_after,
+                    s.daily_window.filter(|w| w.valid()),
+                    s.dark_theme,
                 )
             })
-            .unwrap_or((vec![], default, 4, 2, 0, 0));
+            .unwrap_or((vec![], default, 4, 2, 0, 0, None, false));
         for j in &mut jobs {
             if matches!(
                 j.status,
@@ -250,6 +301,10 @@ impl State {
             batch_label: TextEdit::new(""),
             mirror_mode: false,
             mirror_sha: TextEdit::new(""),
+            torrent_mode: false,
+            torrent_file: None,
+            torrent_peer: TextEdit::new(""),
+            torrent_name: TextEdit::new(""),
             batch_folder: None,
             file_drafts: HashMap::new(),
             editing_file: None,
@@ -259,6 +314,9 @@ impl State {
             collapsed: HashSet::new(),
             details: false,
             archive_summary: None,
+            extract_selection: None,
+            remove_target: None,
+            trashing: false,
             workflow: None,
             local_control: None,
             demo,
@@ -292,6 +350,19 @@ impl State {
             parallel,
             bandwidth,
             start_after,
+            daily_window,
+            window_start: TextEdit::new(&crate::schedule::DailyWindow::format_time(
+                daily_window.map(|w| w.start).unwrap_or(22 * 60),
+            )),
+            window_end: TextEdit::new(&crate::schedule::DailyWindow::format_time(
+                daily_window.map(|w| w.end).unwrap_or(6 * 60),
+            )),
+            dark_theme: dark_theme || (demo && std::env::args().any(|a| a == "--demo-dark")),
+            window_was_open: daily_window
+                .is_none_or(|w| crate::schedule::local_minute().is_some_and(|m| w.includes(m))),
+            shutdown_armed: false,
+            shutdown_ready: false,
+            shutdown_jobs: HashSet::new(),
             hold_bucket: start_after.saturating_sub(unix_seconds()).div_ceil(60),
             traffic: Arc::new(crate::traffic::Traffic::new(bandwidth)),
             work: HashMap::new(),
@@ -302,6 +373,7 @@ impl State {
     pub fn open_add(&mut self) {
         self.tab = 0;
         self.show_add = true;
+        self.remove_target = None;
         self.review_files = false;
         self.editing_file = None;
         self.compose_dest = TextEdit::new(&self.destination.text);
@@ -327,6 +399,109 @@ impl State {
     }
     pub fn batch_preview(&self) -> BatchPreview {
         parse_batch(&self.url.text, &self.jobs)
+    }
+    pub fn select_torrent(&mut self, path: PathBuf) {
+        self.torrent_file = None;
+        match crate::torrent::read_metainfo(&path) {
+            Ok(meta) => {
+                self.torrent_name = TextEdit::new(
+                    if crate::batch_suggestion::validate_name(&meta.name).is_ok() {
+                        &meta.name
+                    } else {
+                        "download"
+                    },
+                );
+                self.torrent_file = Some((path, meta));
+                self.message.clear();
+            }
+            Err(e) => self.message = e.message().into(),
+        }
+    }
+    pub fn add_torrent(&mut self) {
+        if self.store.is_none() {
+            self.message = "Queue storage unavailable; open BAM normally".into();
+            return;
+        }
+        let Some((path, meta)) = &self.torrent_file else {
+            self.message = "Select a local .torrent file.".into();
+            return;
+        };
+        let peer = match crate::torrent::parse_peer(&self.torrent_peer.text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.message = e.message().into();
+                return;
+            }
+        };
+        if self.jobs.iter().any(|j| {
+            !matches!(j.status, Status::Completed | Status::Cancelled)
+                && j.torrent
+                    .as_ref()
+                    .is_some_and(|t| t.info_hash == meta.info_hash())
+        }) {
+            self.message = "This torrent is already in the queue.".into();
+            return;
+        }
+        // Re-read the explicit file to ensure the previewed identity is still the same.
+        if !crate::torrent::read_metainfo(path).is_ok_and(|m| m.info_hash() == meta.info_hash()) {
+            self.message = "Torrent metadata changed; select it again.".into();
+            return;
+        }
+        let dir = PathBuf::from(self.compose_dest.text.trim());
+        let mut reserved = self
+            .jobs
+            .iter()
+            .filter(|j| j.status != Status::Cancelled)
+            .map(|j| j.destination.clone())
+            .collect::<HashSet<_>>();
+        let dest = match crate::batch_suggestion::allocate_path(
+            &dir,
+            &self.torrent_name.text,
+            &mut reserved,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                self.message = e;
+                return;
+            }
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        self.jobs.insert(
+            0,
+            Job {
+                id: id.clone(),
+                batch: String::new(),
+                priority: 1,
+                mirror: None,
+                connections: None,
+                identity: None,
+                torrent: Some(TorrentConfig {
+                    metainfo: path.clone(),
+                    peer: peer.to_string(),
+                    info_hash: meta.info_hash(),
+                }),
+                url: String::new(),
+                destination: dest,
+                status: Status::Queued,
+                downloaded: 0,
+                total: Some(meta.total),
+                error: String::new(),
+                speed: 0.,
+            },
+        );
+        if !self.save() {
+            self.jobs.retain(|j| j.id != id);
+            self.message = "Queue not saved. No torrent started.".into();
+            return;
+        }
+        self.selected = Some(id);
+        self.torrent_file = None;
+        self.torrent_peer = TextEdit::new("");
+        self.torrent_name = TextEdit::new("");
+        self.show_add = false;
+        self.torrent_mode = false;
+        self.message = "1 direct-peer download added".into();
+        self.schedule();
     }
     pub fn add(&mut self) {
         if self.store.is_none() {
@@ -374,6 +549,7 @@ impl State {
             self.batch_label = TextEdit::new("");
             self.batch_folder = None;
             self.mirror_mode = false;
+            self.torrent_mode = false;
             self.mirror_sha = TextEdit::new("");
             self.file_drafts.clear();
             self.editing_file = None;
@@ -422,6 +598,7 @@ impl State {
             };
             self.open_add();
             self.mirror_mode = false;
+            self.torrent_mode = false;
             self.url = TextEdit::new(&draft);
             self.message = if parsed.invalid > 0 || parsed.duplicates > 0 {
                 format!(
@@ -559,7 +736,9 @@ impl State {
                     batch: batch.clone(),
                     priority: 1,
                     mirror: mirror.clone(),
+                    torrent: None,
                     connections: None,
+                    identity: None,
                     url: url.into(),
                     destination: dest,
                     status: Status::Queued,
@@ -745,8 +924,146 @@ impl State {
             self.start_after = old;
         }
     }
+    pub fn window_open(&self) -> bool {
+        self.daily_window
+            .is_none_or(|w| crate::schedule::local_minute().is_some_and(|m| w.includes(m)))
+    }
+    pub fn apply_daily_window(&mut self, enable: bool) {
+        let next = if enable {
+            match crate::schedule::DailyWindow::parse(
+                &self.window_start.text,
+                &self.window_end.text,
+            ) {
+                Some(w) => Some(w),
+                None => {
+                    self.message = "Enter different local times in HH:MM format.".into();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let old = self.daily_window;
+        self.daily_window = next;
+        if self.save() {
+            self.message = if enable {
+                "Daily start window saved".into()
+            } else {
+                "Daily start window disabled".into()
+            };
+            self.schedule();
+        } else {
+            self.daily_window = old;
+        }
+    }
+    pub fn set_theme(&mut self, dark: bool) {
+        let old = self.dark_theme;
+        self.dark_theme = dark;
+        if !self.save() && self.store.is_some() {
+            self.dark_theme = old;
+        }
+    }
+    pub fn arm_shutdown(&mut self) {
+        if self.shutdown_armed || self.shutdown_ready {
+            self.cancel_shutdown();
+            return;
+        }
+        if self.demo || self.store.is_none() {
+            self.message = "Available only in the normal app.".into();
+            return;
+        }
+        self.shutdown_jobs = self
+            .jobs
+            .iter()
+            .filter(|j| matches!(j.status, Status::Queued | Status::Downloading))
+            .map(|j| j.id.clone())
+            .collect();
+        if self.shutdown_jobs.is_empty() {
+            self.message = "Queue a transfer before enabling the shutdown prompt.".into();
+            return;
+        }
+        self.shutdown_armed = true;
+        self.message =
+            "BAM will ask before shutdown when the selected queue finishes successfully.".into();
+    }
+    pub fn cancel_shutdown(&mut self) {
+        self.shutdown_armed = false;
+        self.shutdown_ready = false;
+        self.shutdown_jobs.clear();
+    }
+    fn observe_shutdown(&mut self) -> bool {
+        if !self.shutdown_armed {
+            return false;
+        }
+        if self.jobs.iter().any(|j| {
+            self.shutdown_jobs.contains(&j.id)
+                && matches!(
+                    j.status,
+                    Status::Failed
+                        | Status::Paused
+                        | Status::Cancelled
+                        | Status::Pausing
+                        | Status::Cancelling
+                )
+        }) {
+            self.cancel_shutdown();
+            self.message =
+                "Shutdown prompt cancelled: a watched transfer stopped or failed.".into();
+            return true;
+        }
+        if self.shutdown_jobs.iter().all(|id| {
+            self.jobs
+                .iter()
+                .any(|j| &j.id == id && j.status == Status::Completed)
+        }) && self.work.is_empty()
+            && !self.jobs.iter().any(|j| {
+                matches!(
+                    j.status,
+                    Status::Queued | Status::Downloading | Status::Pausing | Status::Cancelling
+                )
+            })
+            && self.workflow.is_none()
+        {
+            self.shutdown_armed = false;
+            self.shutdown_ready = true;
+            return true;
+        }
+        false
+    }
+    pub fn request_shutdown(&mut self) {
+        if !self.shutdown_ready || self.demo || cfg!(test) || self.store.is_none() {
+            return;
+        }
+        if !self.work.is_empty()
+            || self.workflow.is_some()
+            || self.jobs.iter().any(|j| {
+                matches!(
+                    j.status,
+                    Status::Queued | Status::Downloading | Status::Pausing | Status::Cancelling
+                )
+            })
+        {
+            self.cancel_shutdown();
+            self.message = "Shutdown cancelled: BAM has new active work.".into();
+            return;
+        }
+        self.cancel_shutdown();
+        self.stop();
+        match std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", r#"tell application "System Events" to shut down"#])
+            .spawn()
+        {
+            Ok(mut child) => {
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                self.message = "Shutdown requested from macOS.".into();
+            }
+            Err(_) => self.message = "macOS could not be asked to shut down.".into(),
+        }
+    }
     fn schedule(&mut self) -> bool {
-        if self.store.is_none() || self.hold_remaining() > 0 {
+        if self.store.is_none() || self.hold_remaining() > 0 || !self.window_open() {
             return false;
         }
         let mut changed = false;
@@ -760,17 +1077,17 @@ impl State {
                 .filter(|j| self.work.contains_key(&j.id))
                 .filter_map(|j| Self::origin(&j.url))
                 .collect();
-            if self
-                .jobs
-                .iter()
-                .any(|j| j.mirror.is_some() && self.work.contains_key(&j.id))
-            {
+            if self.jobs.iter().any(|j| {
+                (j.mirror.is_some() || j.torrent.is_some()) && self.work.contains_key(&j.id)
+            }) {
                 break;
             }
             let Some(index) = pending_index(&self.jobs, &busy) else {
                 break;
             };
-            if self.jobs[index].mirror.is_some() && !self.work.is_empty() {
+            if (self.jobs[index].mirror.is_some() || self.jobs[index].torrent.is_some())
+                && !self.work.is_empty()
+            {
                 break;
             }
             if self.work.is_empty() {
@@ -784,6 +1101,7 @@ impl State {
             }
             let req = self.jobs[index].request(self.segments);
             let mirror = self.jobs[index].mirror.clone();
+            let torrent = self.jobs[index].torrent.clone();
             let id = self.jobs[index].id.clone();
             self.job_last
                 .insert(id.clone(), self.jobs[index].downloaded);
@@ -800,7 +1118,17 @@ impl State {
                         *slot = Some(p)
                     }
                 };
-                let outcome = if let Some(mirror) = mirror {
+                let outcome = if let Some(torrent) = torrent {
+                    engine::download_torrent(
+                        req,
+                        cc,
+                        report,
+                        traffic,
+                        &torrent.metainfo,
+                        &torrent.peer,
+                        torrent.info_hash,
+                    )
+                } else if let Some(mirror) = mirror {
                     engine::download_verified(
                         req,
                         cc,
@@ -812,7 +1140,11 @@ impl State {
                 } else {
                     engine::download_limited(req, cc, report, traffic)
                 };
-                let _ = tx.send(outcome);
+                let identity = match &outcome {
+                    Outcome::Completed(path) => crate::removal::FileIdentity::capture(path).ok(),
+                    _ => None,
+                };
+                let _ = tx.send(FinishedWork { outcome, identity });
             });
             self.work.insert(
                 id,
@@ -831,8 +1163,12 @@ impl State {
     }
     pub fn tick(&mut self) -> bool {
         let bucket = self.hold_remaining().div_ceil(60);
-        let mut changed =
-            (bucket != self.hold_bucket) | self.collect_workflow() | self.collect_control();
+        let open = self.window_open();
+        let mut changed = (bucket != self.hold_bucket)
+            | (open != self.window_was_open)
+            | self.collect_workflow()
+            | self.collect_control();
+        self.window_was_open = open;
         self.hold_bucket = bucket;
         let mut finished = vec![];
         for j in &mut self.jobs {
@@ -848,11 +1184,12 @@ impl State {
                 }
             }
             match w.result.try_recv() {
-                Ok(out) => {
+                Ok(FinishedWork { outcome, identity }) => {
                     j.speed = 0.;
-                    match out {
+                    match outcome {
                         Outcome::Completed(path) => {
                             j.destination = path;
+                            j.identity = identity;
                             j.status = Status::Completed;
                             if let Some(total) = j.total {
                                 j.downloaded = total
@@ -936,7 +1273,7 @@ impl State {
         for id in finished {
             self.job_last.remove(&id);
         }
-        changed | self.schedule()
+        changed | self.schedule() | self.observe_shutdown()
     }
     pub fn pause_all(&mut self) {
         let ids: Vec<_> = self
@@ -1004,17 +1341,6 @@ impl State {
                 self.resume_all();
                 Reply::ok("Resume requested")
             }
-            Command::ReviewLink { url } => {
-                if self.show_add || !self.url.text.trim().is_empty() || self.demo {
-                    Reply::error("Finish the current BAM draft first")
-                } else {
-                    self.open_add();
-                    self.mirror_mode = false;
-                    self.url = TextEdit::new(url);
-                    self.message = "Review the browser link before enqueueing.".into();
-                    Reply::ok("Link opened for review")
-                }
-            }
         };
         pending.reply(reply);
         true
@@ -1073,6 +1399,208 @@ impl State {
             let _ = sender.send(result);
         });
     }
+    pub fn request_remove(&mut self, id: &str) {
+        if !self.jobs.iter().any(|j| j.id == id) {
+            return;
+        }
+        self.selected = Some(id.into());
+        self.show_add = false;
+        self.details = false;
+        self.tab = 0;
+        self.remove_target = Some(id.into());
+        self.message.clear();
+    }
+    pub fn remove_is_busy(&self, id: &str) -> bool {
+        self.work.contains_key(id) || self.workflow.as_ref().is_some_and(|w| w.id == id)
+    }
+    fn remove_entry(&mut self, id: &str, trashed: bool) -> bool {
+        let Some(index) = self.jobs.iter().position(|j| j.id == id) else {
+            return false;
+        };
+        if self.remove_is_busy(id) {
+            self.message = "Stop this transfer or local task before removing it.".into();
+            return false;
+        }
+        let old = self.jobs.remove(index);
+        if !self.save() {
+            self.jobs.insert(index, old);
+            self.message = if trashed {
+                "File moved to Trash, but the list could not be saved; record retained.".into()
+            } else {
+                "Could not save the list; download record retained.".into()
+            };
+            return false;
+        }
+        if self.shutdown_jobs.contains(id) {
+            self.cancel_shutdown();
+        }
+        self.job_history.remove(id);
+        self.job_last.remove(id);
+        if self.archive_summary.as_ref().is_some_and(|(k, _)| k == id) {
+            self.archive_summary = None;
+        }
+        if self
+            .extract_selection
+            .as_ref()
+            .is_some_and(|(k, _)| k == id)
+        {
+            self.extract_selection = None;
+        }
+        if self.selected.as_deref() == Some(id) {
+            self.selected = self.jobs.first().map(|j| j.id.clone());
+        }
+        self.remove_target = None;
+        self.message = if trashed {
+            "Download removed and file moved to Trash".into()
+        } else {
+            "Download removed from BAM; files kept".into()
+        };
+        true
+    }
+    pub fn remove_download(&mut self, with_file: bool) {
+        let Some(id) = self.remove_target.clone() else {
+            return;
+        };
+        if self.remove_is_busy(&id) {
+            self.message = "Stop this transfer or local task before removing it.".into();
+            return;
+        }
+        if !with_file {
+            self.remove_entry(&id, false);
+            return;
+        }
+        if self.demo || self.store.is_none() || self.workflow.is_some() {
+            return;
+        }
+        let Some(job) = self
+            .jobs
+            .iter()
+            .find(|j| j.id == id && j.status == Status::Completed)
+        else {
+            self.message = "No completed file can be verified for Trash.".into();
+            return;
+        };
+        let Some(identity) = job.identity.clone() else {
+            self.message =
+                "This file has no original BAM ownership proof. Remove the entry only.".into();
+            return;
+        };
+        let path = job.destination.clone();
+        if let Err(e) = identity.verify(&path) {
+            self.message = e;
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.workflow = Some(WorkflowTask {
+            id,
+            receiver,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        self.trashing = true;
+        self.message = "Moving verified file to macOS Trash…".into();
+        thread::spawn(move || {
+            let result = crate::removal::trash_verified(&path, &identity);
+            let _ = sender.send(WorkflowResult::Trash(result));
+        });
+    }
+    pub fn video_workflow(&mut self, id: &str) {
+        if self.demo || self.workflow.is_some() {
+            return;
+        }
+        let Some(j) = self
+            .jobs
+            .iter()
+            .find(|j| j.id == id && j.status == Status::Completed)
+        else {
+            return;
+        };
+        let path = j.destination.clone();
+        let filename = format!(
+            "{}-720p.m4v",
+            path.file_stem().and_then(|n| n.to_str()).unwrap_or("video")
+        );
+        let output = path.with_file_name(filename);
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = cancel.clone();
+        self.workflow = Some(WorkflowTask {
+            id: id.into(),
+            receiver,
+            cancel,
+        });
+        self.message = "Converting locally to M4V (up to 720p)…".into();
+        thread::spawn(move || {
+            let _ = sender.send(WorkflowResult::Video(crate::video_convert::convert_to_m4v(
+                &path, &output, &token,
+            )));
+        });
+    }
+    pub fn prepare_member(&mut self, id: &str, index: usize) {
+        if self.demo || self.workflow.is_some() {
+            return;
+        }
+        let Some(j) = self
+            .jobs
+            .iter()
+            .find(|j| j.id == id && j.status == Status::Completed)
+        else {
+            return;
+        };
+        let path = j.destination.clone();
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.workflow = Some(WorkflowTask {
+            id: id.into(),
+            receiver,
+            cancel,
+        });
+        self.extract_selection = None;
+        self.message = "Verifying selected ZIP member…".into();
+        thread::spawn(move || {
+            let _ = sender.send(WorkflowResult::Member(crate::zip_extract::inspect_member(
+                &path, index,
+            )));
+        });
+    }
+    pub fn extract_member(&mut self, id: &str) {
+        if self.demo || self.workflow.is_some() {
+            return;
+        }
+        let Some((selected, member)) = self.extract_selection.take() else {
+            return;
+        };
+        if selected != id {
+            self.extract_selection = Some((selected, member));
+            return;
+        }
+        let Some(j) = self
+            .jobs
+            .iter()
+            .find(|j| j.id == id && j.status == Status::Completed)
+        else {
+            return;
+        };
+        if crate::batch_suggestion::validate_name(&member.filename).is_err() {
+            self.message = "Unsafe archive member filename.".into();
+            return;
+        }
+        let path = j.destination.clone();
+        let output = path.with_file_name(&member.filename);
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = cancel.clone();
+        self.workflow = Some(WorkflowTask {
+            id: id.into(),
+            receiver,
+            cancel,
+        });
+        self.message = "Extracting selected member locally…".into();
+        thread::spawn(move || {
+            let result =
+                crate::zip_extract::extract_member(&path, &member, &output, &token, |_, _| {});
+            let _ = sender.send(WorkflowResult::Extract(result));
+        });
+    }
     pub fn cancel_workflow(&mut self) {
         if let Some(w) = &self.workflow {
             w.cancel.store(true, Ordering::Relaxed);
@@ -1089,10 +1617,29 @@ impl State {
         };
         let id = w.id.clone();
         self.workflow = None;
+        self.trashing = false;
         match result {
+            Some(WorkflowResult::Trash(Ok(()))) => {
+                self.remove_entry(&id, true);
+            }
+            Some(WorkflowResult::Trash(Err(e))) => self.message = e,
             Some(WorkflowResult::Archive(Ok(summary))) => {
                 self.archive_summary = Some((id, summary));
                 self.message = "ZIP directory loaded. Contents not extracted.".into();
+            }
+            Some(WorkflowResult::Video(Ok(_))) => {
+                self.message = "M4V conversion complete. Original kept.".into()
+            }
+            Some(WorkflowResult::Video(Err(e))) => self.message = e.message().into(),
+            Some(WorkflowResult::Member(Ok(member))) => {
+                self.extract_selection = Some((id, member));
+                self.message = "Confirm the selected archive member and output.".into();
+            }
+            Some(WorkflowResult::Member(Err(e)) | WorkflowResult::Extract(Err(e))) => {
+                self.message = e.message().into()
+            }
+            Some(WorkflowResult::Extract(Ok(_))) => {
+                self.message = "Archive member extracted. Original kept.".into()
             }
             Some(WorkflowResult::Conversion(Ok(_))) => {
                 self.message = "M4A conversion complete. Original kept.".into()
@@ -1129,6 +1676,7 @@ impl State {
     }
     pub fn stop(&mut self) {
         self.local_control = None;
+        self.cancel_shutdown();
         self.cancel_workflow();
         for w in self.work.values() {
             let _ = w
@@ -1156,6 +1704,8 @@ impl State {
                 parallel: self.parallel,
                 bandwidth: self.bandwidth,
                 start_after: self.start_after,
+                daily_window: self.daily_window,
+                dark_theme: self.dark_theme,
             };
             if let Ok(data) = serde_json::to_vec(&saved) {
                 let result = (|| -> std::io::Result<()> {
@@ -1313,7 +1863,9 @@ fn demo_jobs() -> Vec<Job> {
         },
         priority: 1,
         mirror: None,
+        torrent: None,
         connections: None,
+        identity: None,
         url: format!("https://downloads.example.invalid/{name}"),
         destination: PathBuf::from(format!("/Downloads/{name}")),
         status,
@@ -1505,6 +2057,131 @@ https://example.invalid/project/b.zip",
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn remove_list_preserves_file_and_unverified_replacement_never_trashes() {
+        let dir = std::env::temp_dir().join(format!("bam-remove-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("file.bin");
+        fs::write(&path, b"download").unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.parallel = 0;
+        let mut j = demo_jobs().remove(3);
+        j.destination = path.clone();
+        j.status = Status::Completed;
+        let id = j.id.clone();
+        s.jobs.push(j);
+        s.request_remove(&id);
+        s.remove_download(true);
+        assert_eq!(s.jobs.len(), 1);
+        assert!(!s.trashing);
+        assert_eq!(fs::read(&path).unwrap(), b"download");
+        s.jobs[0].identity = Some(crate::removal::FileIdentity::capture(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"new external file").unwrap();
+        s.remove_download(true);
+        assert_eq!(s.jobs.len(), 1);
+        assert!(!s.trashing);
+        assert!(s.workflow.is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"new external file");
+        s.remove_download(false);
+        assert!(s.jobs.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"new external file");
+        let saved: Saved =
+            serde_json::from_slice(&fs::read(dir.join("queue.json")).unwrap()).unwrap();
+        assert!(saved.jobs.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn direct_torrent_queue_revalidates_identity_and_persists_without_network() {
+        use sha1::{Digest, Sha1};
+        let dir = std::env::temp_dir().join(format!("bam-torrent-queue-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let meta_path = dir.join("test.torrent");
+        let mut bytes =
+            b"d4:infod6:lengthi5e4:name8:file.bin12:piece lengthi16384e6:pieces20:".to_vec();
+        bytes.extend_from_slice(&Sha1::digest(b"hello"));
+        bytes.extend_from_slice(b"ee");
+        fs::write(&meta_path, &bytes).unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.destination = TextEdit::new(dir.to_str().unwrap());
+        s.parallel = 0;
+        s.open_add();
+        s.torrent_mode = true;
+        s.select_torrent(meta_path.clone());
+        assert!(s.torrent_file.is_some());
+        assert_eq!(s.torrent_name.text, "file.bin");
+        s.add_torrent();
+        assert!(s.jobs.is_empty());
+        s.torrent_peer = TextEdit::new("127.0.0.1:6881");
+        s.add_torrent();
+        assert_eq!(s.jobs.len(), 1);
+        assert!(s.work.is_empty());
+        assert_eq!(s.jobs[0].total, Some(5));
+        let saved: Saved =
+            serde_json::from_slice(&fs::read(dir.join("queue.json")).unwrap()).unwrap();
+        let t = saved.jobs[0].torrent.as_ref().unwrap();
+        assert_eq!(t.peer, "127.0.0.1:6881");
+        fs::write(&meta_path, b"invalid").unwrap();
+        let result = engine::download_torrent(
+            saved.jobs[0].request(4),
+            Arc::new(AtomicU8::new(RUN)),
+            |_| {},
+            Arc::new(crate::traffic::Traffic::new(0)),
+            &t.metainfo,
+            &t.peer,
+            t.info_hash,
+        );
+        assert!(matches!(result, Outcome::Failed(_)));
+        assert!(!saved.jobs[0].destination.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn daily_window_blocks_new_work_and_shutdown_prompt_requires_success() {
+        let dir = std::env::temp_dir().join(format!("bam-schedule-power-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.destination = TextEdit::new(dir.to_str().unwrap());
+        let now = crate::schedule::local_minute().unwrap();
+        s.window_start = TextEdit::new(&crate::schedule::DailyWindow::format_time(
+            (now + 60) % 1440,
+        ));
+        s.window_end = TextEdit::new(&crate::schedule::DailyWindow::format_time(
+            (now + 120) % 1440,
+        ));
+        s.apply_daily_window(true);
+        assert!(s.daily_window.is_some());
+        assert!(!s.window_open());
+        assert!(!s.paste_links("https://example.invalid/hold.zip"));
+        assert_eq!(s.jobs[0].status, Status::Queued);
+        assert!(s.work.is_empty());
+        s.set_theme(true);
+        let saved: Saved =
+            serde_json::from_slice(&fs::read(dir.join("queue.json")).unwrap()).unwrap();
+        assert!(saved.dark_theme);
+        assert_eq!(saved.daily_window, s.daily_window);
+        s.arm_shutdown();
+        assert!(s.shutdown_armed);
+        assert!(!s.shutdown_ready);
+        s.jobs[0].status = Status::Failed;
+        assert!(s.observe_shutdown());
+        assert!(!s.shutdown_ready);
+        assert!(!s.shutdown_armed);
+        s.jobs[0].status = Status::Queued;
+        s.arm_shutdown();
+        s.jobs[0].status = Status::Completed;
+        assert!(s.observe_shutdown());
+        assert!(s.shutdown_ready);
+        s.cancel_shutdown();
+        assert!(!s.shutdown_ready);
+        s.parallel = 0;
+        s.apply_daily_window(false);
+        assert!(s.window_open());
+        assert!(s.work.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn native_context_menu_changes_file_priority_and_next_connections() {
         let dir = std::env::temp_dir().join(format!("bam-context-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
@@ -1539,7 +2216,7 @@ https://example.invalid/project/b.zip",
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn local_control_app_reactor_reviews_link_without_starting_transfer() {
+    fn local_control_app_reactor_status_is_aggregate_only() {
         let dir = PathBuf::from("/tmp").join(format!("bc-{}", uuid::Uuid::new_v4()));
         let mut b = fs::DirBuilder::new();
         b.mode(0o700);
@@ -1548,17 +2225,12 @@ https://example.invalid/project/b.zip",
         let mut s = State::new();
         s.store = Some(dir.join("queue.json"));
         s.parallel = 0;
+        s.jobs = vec![demo_jobs().remove(1)];
         s.local_control =
             Some(crate::integration::Control::enable_at(control_dir.clone()).unwrap());
         let peer = control_dir.clone();
         let handle = thread::spawn(move || {
-            crate::integration::call_at(
-                &peer,
-                crate::integration::Command::ReviewLink {
-                    url: "https://example.invalid/browser.zip?token=safe-fixture".into(),
-                },
-            )
-            .unwrap()
+            crate::integration::call_at(&peer, crate::integration::Command::Status).unwrap()
         });
         let start = Instant::now();
         while !handle.is_finished() && start.elapsed().as_secs() < 3 {
@@ -1566,14 +2238,9 @@ https://example.invalid/project/b.zip",
             thread::sleep(std::time::Duration::from_millis(10));
         }
         let reply = handle.join().unwrap();
-        assert!(reply.ok);
-        assert!(s.show_add);
-        assert_eq!(
-            s.url.text,
-            "https://example.invalid/browser.zip?token=safe-fixture"
-        );
-        assert!(s.jobs.is_empty());
+        assert_eq!(reply.counts.unwrap().paused, 1);
         assert!(s.work.is_empty());
+        assert!(!s.show_add);
         s.stop();
         assert!(!control_dir.join("session.sock").exists());
         assert!(!control_dir.join("session.token").exists());
@@ -1669,6 +2336,8 @@ https://mirror.invalid/file.zip",
         v.as_object_mut().unwrap().remove("priority");
         v.as_object_mut().unwrap().remove("mirror");
         v.as_object_mut().unwrap().remove("connections");
+        v.as_object_mut().unwrap().remove("torrent");
+        v.as_object_mut().unwrap().remove("identity");
         let j: Job = serde_json::from_value(v).unwrap();
         assert!(j.batch.is_empty());
         assert_eq!(j.priority, 1);

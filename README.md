@@ -4,7 +4,7 @@ A fast, native macOS download manager built with Rust and Rune.
 
 ![BAM native preview](assets/preview.png)
 
-Manage HTTP(S) and anonymous FTP(S) transfers in a compact comic-instrument workspace: grouped receipts, selected-file byte progress, real per-transfer speed history, queue, pause, resume, retry and destination. BAM uses up to four verified byte ranges for a file, otherwise it streams the original response sequentially. Local queue and optional browser link review; no cloud account or automatic execution of downloaded files.
+Manage HTTP(S) and anonymous FTP(S) transfers in a compact comic-instrument workspace: grouped receipts, selected-file byte progress, real per-transfer speed history, queue, pause, resume, retry and destination. BAM uses up to four verified byte ranges for a file, otherwise it streams the original response sequentially. Local queue; no cloud account or automatic execution of downloaded files.
 
 ## Build
 
@@ -32,8 +32,12 @@ Optional experimental Blood kernels calculate segment widths and rank eligible q
 - Right-click a transfer for native actions, priority and next-start connection choices. Individual download settings are persisted.
 - Anonymous FTP / implicit FTPS file downloads use the macOS system transport. Plain FTP is unencrypted; both restart on resume. No FTP credentials.
 - Verified mirrors accept two to eight HTTP(S) URLs with a user-supplied trusted SHA-256. Each is tried separately; only verified bytes publish, never combined across origins.
-- Completed local files: explicit Quick Look, bounded ZIP directory inspection (no extraction), and WAV/AIFF/CAF conversion to a new M4A file.
-- Optional [browser handoff and local control](browser/README.md): session-only authenticated same-account Unix socket; browser links open review, never auto-download. Installation is manual and not performed at startup.
+- Completed local files: explicit Quick Look, ZIP32 directory inspection and selected Store/Deflate member extraction (bounded size/expansion, CRC and no overwrite), WAV/AIFF/CAF→M4A, and MP4/MOV/M4V→up-to-720p M4V via native macOS tools.
+- Beta direct-peer torrent: explicitly select a single-file v1 .torrent and numeric trusted complete seeder, verify every piece, restart on resume. No tracker, DHT, magnets, discovery, upload, or inbound listener.
+- Daily local-time start windows (including overnight) are optional and persisted; active files continue. The session-only shutdown option asks again after the watched queue finishes successfully; no automatic or forced shutdown.
+- Comic Paper and Midnight Ink appearance presets.
+- Remove from BAM preserves files. Move to Trash requires a verified unchanged completed file captured at publication, never missing/legacy/partial/replaced files. Stop active work first. For incomplete data, explicitly cancel its transfer to discard its BAM workspace before removing the entry. Recover a trashed file manually.
+- Optional local control: enable for the current session in Settings, then use `bam --control status|pause-all|resume-all` with the installed binary. Authenticated same-account Unix socket only; no URLs, credentials or paths in responses; no TCP port.
 
 ## Tests
 
@@ -56,4 +60,4 @@ A stalled connection may take up to the blocking client's 120-second read timeou
 
 ## Scope
 
-Native macOS, English, single comic theme. Still not implemented: general BitTorrent (magnets, tracker/DHT and swarm), network remote access, recurring schedules, automatic OS shutdown, partial archive extraction/preview, arbitrary video conversion, supported-site scraping, other themes/languages and cross-platform distribution. FTPS interoperability, actual browser registration and the OS quarantine attribute have not been end-to-end verified; the app opts into macOS file quarantine. No public binary release yet.
+Native macOS, English, two comic themes. Still not implemented: general BitTorrent swarm/magnets, network remote access, remote partial-archive extraction/preview, arbitrary codec conversion, additional languages and cross-platform distribution. FTPS interoperability, the shutdown OS action and downloaded-file quarantine have not been end-to-end verified; macOS file quarantine is enabled and shutdown always requires explicit confirmation. No public binary release yet.

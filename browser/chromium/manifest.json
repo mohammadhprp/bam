@@ -1,9 +1,0 @@
-{
-  "manifest_version": 3,
-  "name": "Send link to BAM",
-  "version": "0.1.0",
-  "description": "Review a link in BAM using an explicit menu action.",
-  "permissions": ["contextMenus", "nativeMessaging"],
-  "background": {"service_worker": "background.js"},
-  "action": {"default_title": "Send a link to BAM using its context menu"}
-}
