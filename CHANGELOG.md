@@ -10,3 +10,5 @@
 - Search, status/type/batch groups, queue priority, global resume alongside pause.
 - Original differentiated file icons and comic empty illustration; macOS quarantine opt-in.
 - Cmd/Ctrl+V queues valid clipboard URLs directly; mixed input or an unavailable destination opens the composer for review.
+- Separate semantic transfer states, aggregate payload bandwidth limits, and optional delayed starts.
+- Related URLs suggest an optional folder; individual filenames and destinations can be edited in batch review.

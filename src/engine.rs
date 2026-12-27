@@ -99,26 +99,6 @@ pub fn safe_name(u: &Url) -> String {
     }
     s
 }
-pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
-    let p = Path::new(name);
-    let stem = p.file_stem().and_then(|x| x.to_str()).unwrap_or("download");
-    let ext = p.extension().and_then(|x| x.to_str());
-    for i in 1..10000 {
-        let n = match ext {
-            Some(e) => format!("{stem} ({i}).{e}"),
-            None => format!("{stem} ({i})"),
-        };
-        let file = dir.join(n);
-        if !file.exists() {
-            return file;
-        }
-    }
-    dir.join(format!("{}-{}", uuid::Uuid::new_v4(), name))
-}
 fn client() -> Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -288,6 +268,7 @@ fn stream<F: Fn(Progress)>(
     start: Instant,
     initial: u64,
     progress: &F,
+    traffic: &crate::traffic::Traffic,
 ) -> Result<()> {
     let mut buf = vec![0; BUFFER];
     let mut written = 0;
@@ -299,6 +280,10 @@ fn stream<F: Fn(Progress)>(
         let n = r.read(&mut buf).map_err(|_| Failure::Network)?;
         if n == 0 {
             break;
+        }
+        if !traffic.acquire(n, control) {
+            f.sync_all().map_err(|_| Failure::Disk)?;
+            return Err(Failure::Stopped);
         }
         written += n as u64;
         if expected.is_some_and(|e| written > e) {
@@ -319,6 +304,7 @@ fn transfer<F: Fn(Progress) + Send + Sync>(
     control: &AtomicU8,
     progress: &F,
     dir: &Path,
+    traffic: &crate::traffic::Traffic,
 ) -> Result<PathBuf> {
     let c = client()?;
     let probe = get(&c, &req.url, Some((0, 0, "")), control)?;
@@ -406,6 +392,7 @@ fn transfer<F: Fn(Progress) + Send + Sync>(
                         start,
                         initial,
                         progress,
+                        traffic,
                     )
                 }));
             }
@@ -483,6 +470,7 @@ fn transfer<F: Fn(Progress) + Send + Sync>(
         Instant::now(),
         0,
         progress,
+        traffic,
     )?;
     finalize(req, &output, control)
 }
@@ -494,10 +482,24 @@ fn finalize(req: &Request, path: &Path, control: &AtomicU8) -> Result<PathBuf> {
     }
     Ok(req.destination.clone())
 }
+#[cfg(test)]
 pub fn download<F: Fn(Progress) + Send + Sync>(
     req: Request,
     control: Arc<AtomicU8>,
     progress: F,
+) -> Outcome {
+    download_limited(
+        req,
+        control,
+        progress,
+        Arc::new(crate::traffic::Traffic::new(0)),
+    )
+}
+pub fn download_limited<F: Fn(Progress) + Send + Sync>(
+    req: Request,
+    control: Arc<AtomicU8>,
+    progress: F,
+    traffic: Arc<crate::traffic::Traffic>,
 ) -> Outcome {
     if validate_url(&req.url).is_err() {
         return Outcome::Failed("Invalid HTTP(S) URL".into());
@@ -506,7 +508,7 @@ pub fn download<F: Fn(Progress) + Send + Sync>(
         Ok(x) => x,
         Err(_) => return Outcome::Failed("Cannot create private transfer workspace".into()),
     };
-    match transfer(&req, &control, &progress, &dir) {
+    match transfer(&req, &control, &progress, &dir, &traffic) {
         Ok(p) => {
             let _ = fs::remove_dir_all(&dir);
             Outcome::Completed(p)
@@ -727,6 +729,32 @@ mod http_fixture {
         }
     }
     #[test]
+    fn aggregate_bandwidth_limits_multiple_real_transfers() {
+        let (s, data) = server(0, 0);
+        let (a, dir_a) = request(&s, 4);
+        let (b, dir_b) = request(&s, 4);
+        let traffic = Arc::new(crate::traffic::Traffic::new(5 * 1024 * 1024));
+        let start = Instant::now();
+        thread::scope(|scope| {
+            for req in [a, b] {
+                let traffic = traffic.clone();
+                let expected = data.clone();
+                scope.spawn(move || {
+                    let path = req.destination.clone();
+                    assert!(matches!(
+                        download_limited(req, Arc::new(AtomicU8::new(RUN)), |_| {}, traffic),
+                        Outcome::Completed(_)
+                    ));
+                    assert_eq!(fs::read(path).unwrap(), *expected);
+                });
+            }
+        });
+        assert!(start.elapsed() >= Duration::from_millis(1500));
+        eprintln!("8 MiB aggregate at 5 MiB/s: {:?}", start.elapsed());
+        fs::remove_dir_all(dir_a).unwrap();
+        fs::remove_dir_all(dir_b).unwrap();
+    }
+    #[test]
     fn pause_resume_and_no_overwrite() {
         let (s, data) = server(0, 3);
         let (req, dir) = request(&s, 4);
@@ -780,6 +808,7 @@ mod http_fixture {
             began,
             0,
             &|_| {},
+            &crate::traffic::Traffic::new(0),
         )
         .unwrap();
         assert!(began.elapsed() > Duration::from_millis(300));

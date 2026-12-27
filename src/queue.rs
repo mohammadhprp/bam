@@ -13,13 +13,14 @@ use std::{
         mpsc,
     },
     thread,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub enum Status {
     Queued,
     Downloading,
     Pausing,
+    Cancelling,
     Paused,
     Cancelled,
     Completed,
@@ -30,7 +31,8 @@ impl Status {
         match self {
             Self::Queued => "Queued",
             Self::Downloading => "Downloading",
-            Self::Pausing => "Stopping",
+            Self::Pausing => "Pausing",
+            Self::Cancelling => "Cancelling",
             Self::Paused => "Paused",
             Self::Cancelled => "Cancelled",
             Self::Completed => "Completed",
@@ -85,11 +87,19 @@ struct Saved {
     destination: PathBuf,
     segments: usize,
     parallel: usize,
+    #[serde(default)]
+    bandwidth: u64,
+    #[serde(default)]
+    start_after: u64,
 }
 struct Work {
     control: Arc<AtomicU8>,
     latest: Arc<Mutex<Option<Progress>>>,
     result: mpsc::Receiver<Outcome>,
+}
+pub struct FileDraft {
+    pub name: TextEdit,
+    pub directory: TextEdit,
 }
 pub struct State {
     pub logo: rune::Pixels,
@@ -97,6 +107,10 @@ pub struct State {
     pub show_add: bool,
     pub compose_dest: TextEdit,
     pub batch_label: TextEdit,
+    pub batch_folder: Option<String>,
+    pub file_drafts: HashMap<String, FileDraft>,
+    pub editing_file: Option<String>,
+    pub review_files: bool,
     pub query: TextEdit,
     pub grouping: u8,
     pub collapsed: HashSet<String>,
@@ -117,6 +131,10 @@ pub struct State {
     pub selected: Option<String>,
     pub segments: usize,
     pub parallel: usize,
+    pub bandwidth: u64,
+    pub start_after: u64,
+    hold_bucket: u64,
+    traffic: Arc<crate::traffic::Traffic>,
     work: HashMap<String, Work>,
     store: Option<PathBuf>,
     last_save: Instant,
@@ -145,20 +163,26 @@ impl State {
             .and_then(|p| fs::read(p).ok())
             .and_then(|b| serde_json::from_slice::<Saved>(&b).ok());
         let default = home().join("Downloads");
-        let (mut jobs, destination, segments, parallel) = saved
+        let (mut jobs, destination, segments, parallel, bandwidth, start_after) = saved
             .map(|s| {
                 (
                     s.jobs,
                     s.destination,
                     s.segments.clamp(1, 4),
                     s.parallel.clamp(1, 2),
+                    if crate::traffic::LIMITS.contains(&s.bandwidth) {
+                        s.bandwidth
+                    } else {
+                        0
+                    },
+                    s.start_after,
                 )
             })
-            .unwrap_or((vec![], default, 4, 2));
+            .unwrap_or((vec![], default, 4, 2, 0, 0));
         for j in &mut jobs {
             if matches!(
                 j.status,
-                Status::Downloading | Status::Pausing | Status::Queued
+                Status::Downloading | Status::Pausing | Status::Cancelling | Status::Queued
             ) {
                 j.status = Status::Paused;
             }
@@ -198,6 +222,10 @@ impl State {
                 destination.to_str().unwrap_or("/Downloads")
             }),
             batch_label: TextEdit::new(""),
+            batch_folder: None,
+            file_drafts: HashMap::new(),
+            editing_file: None,
+            review_files: false,
             query: TextEdit::new(""),
             grouping: 0,
             collapsed: HashSet::new(),
@@ -231,6 +259,10 @@ impl State {
             selected,
             segments,
             parallel,
+            bandwidth,
+            start_after,
+            hold_bucket: start_after.saturating_sub(unix_seconds()).div_ceil(60),
+            traffic: Arc::new(crate::traffic::Traffic::new(bandwidth)),
             work: HashMap::new(),
             store,
             last_save: Instant::now(),
@@ -239,8 +271,28 @@ impl State {
     pub fn open_add(&mut self) {
         self.tab = 0;
         self.show_add = true;
+        self.review_files = false;
+        self.editing_file = None;
         self.compose_dest = TextEdit::new(&self.destination.text);
         self.message.clear();
+    }
+    pub fn edit_file(&mut self, url: String, name: &str) {
+        self.file_drafts
+            .entry(url.clone())
+            .or_insert_with(|| FileDraft {
+                name: TextEdit::new(name),
+                directory: TextEdit::new(""),
+            });
+        self.editing_file = Some(url);
+        self.review_files = true;
+    }
+    pub fn default_file_name(url: &url::Url) -> String {
+        let name = engine::safe_name(url);
+        if crate::batch_suggestion::validate_name(&name).is_ok() {
+            name
+        } else {
+            "download".into()
+        }
     }
     pub fn batch_preview(&self) -> BatchPreview {
         parse_batch(&self.url.text, &self.jobs)
@@ -264,9 +316,13 @@ impl State {
             .chars()
             .take(80)
             .collect::<String>();
-        if self.enqueue(parsed.urls, dir, batch) {
+        if self.enqueue(parsed.urls, dir, batch, true) {
             self.url = TextEdit::new("");
             self.batch_label = TextEdit::new("");
+            self.batch_folder = None;
+            self.file_drafts.clear();
+            self.editing_file = None;
+            self.review_files = false;
             self.show_add = false;
         }
     }
@@ -316,14 +372,14 @@ impl State {
             };
             return true;
         }
-        if self.enqueue(parsed.urls, dir, String::new()) {
+        if self.enqueue(parsed.urls, dir, String::new(), false) {
             self.query = TextEdit::new("");
         }
         false
     }
 
     /// Commit the entire batch before scheduling any transfer.
-    fn enqueue(&mut self, urls: Vec<url::Url>, dir: PathBuf, batch: String) -> bool {
+    fn enqueue(&mut self, urls: Vec<url::Url>, dir: PathBuf, batch: String, custom: bool) -> bool {
         if self.store.is_none() {
             self.message = "Queue storage unavailable; open BAM normally".into();
             return false;
@@ -338,11 +394,92 @@ impl State {
             .filter(|j| j.status != Status::Cancelled)
             .map(|j| j.destination.clone())
             .collect::<HashSet<_>>();
-        let mut created = Vec::new();
-        let count = urls.len();
+        // Validate every override before creating an explicitly selected subfolder.
+        let mut specs = Vec::with_capacity(urls.len());
         for url in urls {
-            let name = engine::safe_name(&url);
-            let dest = reserve_path(&dir, &name, &mut reserved);
+            let draft = if custom {
+                self.file_drafts.get(url.as_str())
+            } else {
+                None
+            };
+            let name = draft
+                .map(|d| d.name.text.clone())
+                .unwrap_or_else(|| Self::default_file_name(&url));
+            if let Err(err) = crate::batch_suggestion::validate_name(&name) {
+                self.message = err;
+                return false;
+            }
+            let override_dir = draft
+                .map(|d| d.directory.text.trim())
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from);
+            if override_dir
+                .as_ref()
+                .is_some_and(|p| !p.is_absolute() || !p.is_dir())
+            {
+                self.message = "Each file destination must be an existing absolute folder.".into();
+                return false;
+            }
+            specs.push((url, name, override_dir));
+        }
+        let mut created_folder = None;
+        let base = if custom && specs.iter().any(|(_, _, p)| p.is_none()) {
+            if let Some(name) = &self.batch_folder {
+                if let Err(err) = crate::batch_suggestion::validate_name(name) {
+                    self.message = err;
+                    return false;
+                }
+                let Ok(parent) = fs::canonicalize(&dir) else {
+                    self.message = "Cannot access destination folder.".into();
+                    return false;
+                };
+                let folder = parent.join(name);
+                match fs::create_dir(&folder) {
+                    Ok(()) => created_folder = Some(folder.clone()),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => {
+                        self.message = "Cannot create the selected batch folder.".into();
+                        return false;
+                    }
+                }
+                if !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir())
+                    || fs::canonicalize(&folder).ok().as_ref() != Some(&folder)
+                {
+                    if let Some(p) = created_folder {
+                        let _ = fs::remove_dir(p);
+                    }
+                    self.message =
+                        "Selected batch folder is not a real directory beneath the destination."
+                            .into();
+                    return false;
+                }
+                folder
+            } else {
+                dir
+            }
+        } else {
+            dir
+        };
+        let mut planned = Vec::with_capacity(specs.len());
+        for (url, name, override_dir) in specs {
+            match crate::batch_suggestion::allocate_path(
+                override_dir.as_deref().unwrap_or(&base),
+                &name,
+                &mut reserved,
+            ) {
+                Ok(dest) => planned.push((url, dest)),
+                Err(err) => {
+                    if let Some(p) = created_folder {
+                        let _ = fs::remove_dir(p);
+                    }
+                    self.message = err;
+                    return false;
+                }
+            }
+        }
+        let mut created = Vec::new();
+        let count = planned.len();
+        for (url, dest) in planned {
             let id = uuid::Uuid::new_v4().to_string();
             created.push(id.clone());
             self.jobs.insert(
@@ -364,6 +501,9 @@ impl State {
         if !self.save() {
             let ids = created.into_iter().collect::<HashSet<_>>();
             self.jobs.retain(|j| !ids.contains(&j.id));
+            if let Some(p) = created_folder {
+                let _ = fs::remove_dir(p);
+            }
             self.message = "Queue not saved. No downloads started.".into();
             return false;
         }
@@ -384,7 +524,7 @@ impl State {
     }
     pub fn resume_all(&mut self) {
         for j in &mut self.jobs {
-            if matches!(j.status, Status::Paused | Status::Failed) {
+            if j.status == Status::Paused {
                 if j.destination.exists() {
                     j.status = Status::Failed;
                     j.error = "Destination already exists; existing file kept".into()
@@ -451,7 +591,7 @@ impl State {
         if let Some(w) = self.work.get(id) {
             w.control.store(CANCEL, Ordering::Relaxed);
             if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
-                j.status = Status::Pausing;
+                j.status = Status::Cancelling;
             }
         } else if let Some(j) = self
             .jobs
@@ -469,8 +609,47 @@ impl State {
             .ok()
             .map(|u| u.origin().ascii_serialization())
     }
+    pub fn set_bandwidth(&mut self, rate: u64) {
+        if !crate::traffic::LIMITS.contains(&rate) {
+            return;
+        }
+        let old = self.bandwidth;
+        self.bandwidth = rate;
+        if self.save() {
+            self.traffic.set_rate(rate);
+            self.message = if rate == 0 {
+                "Bandwidth limit removed".into()
+            } else {
+                format!("Aggregate bandwidth limit: {}/s", bytes(rate))
+            };
+        } else {
+            self.bandwidth = old;
+        }
+    }
+    pub fn hold_remaining(&self) -> u64 {
+        self.start_after.saturating_sub(unix_seconds())
+    }
+    pub fn hold_starts(&mut self, minutes: u64) {
+        let old = self.start_after;
+        self.start_after = if minutes == 0 {
+            0
+        } else {
+            unix_seconds().saturating_add(minutes.min(1440) * 60)
+        };
+        if self.save() {
+            if minutes == 0 {
+                self.message = "Queue starts released".into();
+                self.schedule();
+            } else {
+                self.message =
+                    format!("New starts held for {minutes} minutes; active transfers continue.");
+            }
+        } else {
+            self.start_after = old;
+        }
+    }
     fn schedule(&mut self) -> bool {
-        if self.store.is_none() {
+        if self.store.is_none() || self.hold_remaining() > 0 {
             return false;
         }
         let mut changed = false;
@@ -500,17 +679,24 @@ impl State {
             let id = self.jobs[index].id.clone();
             self.job_last
                 .insert(id.clone(), self.jobs[index].downloaded);
+            self.job_history.remove(&id);
             let control = Arc::new(AtomicU8::new(RUN));
             let latest = Arc::new(Mutex::new(None));
             let lc = latest.clone();
             let cc = control.clone();
+            let traffic = self.traffic.clone();
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
-                let outcome = engine::download(req, cc, move |p| {
-                    if let Ok(mut slot) = lc.lock() {
-                        *slot = Some(p)
-                    }
-                });
+                let outcome = engine::download_limited(
+                    req,
+                    cc,
+                    move |p| {
+                        if let Ok(mut slot) = lc.lock() {
+                            *slot = Some(p)
+                        }
+                    },
+                    traffic,
+                );
                 let _ = tx.send(outcome);
             });
             self.work.insert(
@@ -529,7 +715,9 @@ impl State {
         changed
     }
     pub fn tick(&mut self) -> bool {
-        let mut changed = false;
+        let bucket = self.hold_remaining().div_ceil(60);
+        let mut changed = bucket != self.hold_bucket;
+        self.hold_bucket = bucket;
         let mut finished = vec![];
         for j in &mut self.jobs {
             let Some(w) = self.work.get(&j.id) else {
@@ -670,12 +858,14 @@ impl State {
     }
     pub fn stop(&mut self) {
         for w in self.work.values() {
-            w.control.store(PAUSE, Ordering::Relaxed)
+            let _ = w
+                .control
+                .compare_exchange(RUN, PAUSE, Ordering::Relaxed, Ordering::Relaxed);
         }
         for j in &mut self.jobs {
             if matches!(
                 j.status,
-                Status::Downloading | Status::Pausing | Status::Queued
+                Status::Downloading | Status::Pausing | Status::Cancelling | Status::Queued
             ) {
                 j.status = Status::Paused;
             }
@@ -691,6 +881,8 @@ impl State {
                 destination: PathBuf::from(self.destination.text.trim()),
                 segments: self.segments,
                 parallel: self.parallel,
+                bandwidth: self.bandwidth,
+                start_after: self.start_after,
             };
             if let Ok(data) = serde_json::to_vec(&saved) {
                 let result = (|| -> std::io::Result<()> {
@@ -717,6 +909,12 @@ impl State {
         }
         false
     }
+}
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 fn pending_index(jobs: &[Job], busy: &[String]) -> Option<usize> {
     jobs.iter()
@@ -781,29 +979,6 @@ fn parse_batch(text: &str, jobs: &[Job]) -> BatchPreview {
         }
     }
     out
-}
-fn reserve_path(dir: &std::path::Path, name: &str, reserved: &mut HashSet<PathBuf>) -> PathBuf {
-    let path = engine::unique_path(dir, name);
-    if reserved.insert(path.clone()) {
-        return path;
-    }
-    let p = std::path::Path::new(name);
-    let stem = p.file_stem().and_then(|v| v.to_str()).unwrap_or("download");
-    let ext = p.extension().and_then(|v| v.to_str());
-    for i in 1..10000 {
-        let name = if let Some(e) = ext {
-            format!("{stem} ({i}).{e}")
-        } else {
-            format!("{stem} ({i})")
-        };
-        let candidate = dir.join(name);
-        if !candidate.exists() && reserved.insert(candidate.clone()) {
-            return candidate;
-        }
-    }
-    let candidate = dir.join(format!("{}-{name}", uuid::Uuid::new_v4()));
-    reserved.insert(candidate.clone());
-    candidate
 }
 fn demo_jobs() -> Vec<Job> {
     [
@@ -915,6 +1090,30 @@ https://downloads.example.invalid/DaVinci_Resolve.dmg",
         assert!(parse_batch(&many, &[]).overflow);
     }
     #[test]
+    fn scheduled_hold_is_durable_and_blocks_starts() {
+        let dir = std::env::temp_dir().join(format!("bam-hold-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.destination = TextEdit::new(dir.to_str().unwrap());
+        s.hold_starts(15);
+        s.set_bandwidth(256 * 1024);
+        assert!(!s.paste_links("https://example.invalid/hold.zip"));
+        assert_eq!(s.jobs[0].status, Status::Queued);
+        assert!(s.work.is_empty());
+        assert!(!s.schedule());
+        let saved: Saved =
+            serde_json::from_slice(&fs::read(dir.join("queue.json")).unwrap()).unwrap();
+        assert!(saved.start_after > unix_seconds());
+        assert_eq!(saved.bandwidth, 256 * 1024);
+        s.parallel = 0;
+        s.hold_starts(0);
+        assert_eq!(s.hold_remaining(), 0);
+        assert!(s.work.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn queue_paste_directly_saves_valid_links_and_reviews_mixed_input() {
         let dir = std::env::temp_dir().join(format!("bam-paste-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
@@ -948,6 +1147,63 @@ https://downloads.example.invalid/DaVinci_Resolve.dmg",
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn batch_confirmed_folder_and_per_file_override_commit_atomically() {
+        let dir = std::env::temp_dir().join(format!("bam-batch-edit-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let extra = dir.join("other");
+        fs::create_dir(&extra).unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.destination = TextEdit::new(dir.to_str().unwrap());
+        s.open_add();
+        s.parallel = 0;
+        s.url = TextEdit::new(
+            "https://example.invalid/project/a.zip
+https://example.invalid/project/b.zip",
+        );
+        assert_eq!(
+            crate::batch_suggestion::suggest_folder(&s.batch_preview().urls).as_deref(),
+            Some("project")
+        );
+        assert!(!dir.join("project").exists());
+        s.batch_folder = Some("project".into());
+        s.edit_file(
+            "https://example.invalid/project/b.zip".into(),
+            "renamed.zip",
+        );
+        let draft = s
+            .file_drafts
+            .get_mut("https://example.invalid/project/b.zip")
+            .unwrap();
+        draft.directory = TextEdit::new(extra.to_str().unwrap());
+        draft.name = TextEdit::new("../bad");
+        s.add();
+        assert!(s.jobs.is_empty());
+        assert!(!dir.join("project").exists());
+        s.file_drafts
+            .get_mut("https://example.invalid/project/b.zip")
+            .unwrap()
+            .name = TextEdit::new("renamed.zip");
+        s.add();
+        assert_eq!(s.jobs.len(), 2);
+        assert!(dir.join("project").is_dir());
+        assert!(
+            s.jobs
+                .iter()
+                .any(|j| j.destination == fs::canonicalize(&extra).unwrap().join("renamed.zip"))
+        );
+        assert!(
+            s.jobs
+                .iter()
+                .any(|j| j.destination
+                    == fs::canonicalize(dir.join("project")).unwrap().join("a.zip"))
+        );
+        assert!(!s.show_add);
+        assert!(s.file_drafts.is_empty());
+        assert!(s.work.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn native_command_paste_routes_to_queue_or_focused_search() {
         let dir = std::env::temp_dir().join(format!("bam-native-paste-{}", uuid::Uuid::new_v4()));
@@ -994,10 +1250,10 @@ https://downloads.example.invalid/DaVinci_Resolve.dmg",
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("file.zip"), b"keep").unwrap();
         let mut seen = HashSet::new();
-        let a = reserve_path(&dir, "file.zip", &mut seen);
-        let b = reserve_path(&dir, "file.zip", &mut seen);
+        let a = crate::batch_suggestion::allocate_path(&dir, "file.zip", &mut seen).unwrap();
+        let b = crate::batch_suggestion::allocate_path(&dir, "file.zip", &mut seen).unwrap();
         assert_ne!(a, b);
-        assert_ne!(a, dir.join("file.zip"));
+        assert_ne!(a.file_name().unwrap(), "file.zip");
         assert_eq!(fs::read(dir.join("file.zip")).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
     }

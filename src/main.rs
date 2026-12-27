@@ -1,7 +1,9 @@
+mod batch_suggestion;
 mod engine;
 mod files;
 mod queue;
 mod segment;
+mod traffic;
 mod ui;
 use queue::State;
 use rune::{App, AppSpec, Key, KeyEvent, Tx};

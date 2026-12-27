@@ -7,7 +7,31 @@ const INK: u32 = 0x171511;
 const YELLOW: u32 = 0xffd900;
 const MUTED: u32 = 0x5c584e;
 const BORDER: u32 = 0x99917e;
-const RED: u32 = 0xc43631;
+const RED: u32 = 0xa8322d;
+const GREEN: u32 = 0x355b38;
+const BLUE: u32 = 0x305c83;
+const AMBER: u32 = 0x79530d;
+fn state_color(status: Status) -> u32 {
+    match status {
+        Status::Downloading => BLUE,
+        Status::Paused | Status::Pausing | Status::Cancelling => AMBER,
+        Status::Failed => RED,
+        Status::Completed => GREEN,
+        Status::Queued | Status::Cancelled => MUTED,
+    }
+}
+fn state_note(status: Status) -> &'static str {
+    match status {
+        Status::Downloading => "Receiving data or finalizing the file.",
+        Status::Pausing => "Finishing the current I/O before pausing.",
+        Status::Cancelling => "Stopping the transfer before removing partial files.",
+        Status::Paused => "Resume when ready. Verified partial ranges are retained.",
+        Status::Queued => "Waiting for an available download slot.",
+        Status::Failed => "Retry to resume safely; your existing files are kept.",
+        Status::Completed => "Saved to your destination.",
+        Status::Cancelled => "Transfer cancelled; partial data removed.",
+    }
+}
 fn c(n: u32) -> Color {
     Color::srgb(n)
 }
@@ -58,6 +82,7 @@ fn input(
         .placeholder(placeholder, c(MUTED))
         .on_edit(edit)
         .h(37.)
+        .min_h(33.)
         .w_full()
         .px(11.)
         .radius(5.)
@@ -103,10 +128,13 @@ fn receipt(j: &Job, selected: bool) -> El {
     let id = j.id.clone();
     let active = matches!(
         j.status,
-        Status::Downloading | Status::Pausing | Status::Paused
+        Status::Downloading | Status::Pausing | Status::Cancelling | Status::Paused
     );
     let status = match j.status {
-        Status::Downloading => format!("{}/s", bytes(j.speed as u64)),
+        Status::Downloading if j.total.is_some_and(|t| t > 0 && j.downloaded >= t) => {
+            "Finishing".into()
+        }
+        Status::Downloading if j.speed > 0. => format!("{}/s", bytes(j.speed as u64)),
         _ => j.status.label().to_string(),
     };
     let info = col()
@@ -155,9 +183,9 @@ fn receipt(j: &Job, selected: bool) -> El {
                         } else {
                             status
                         },
-                        10.,
-                        550.,
-                        MUTED,
+                        11.,
+                        750.,
+                        state_color(j.status),
                     )
                     .truncate(),
                 ),
@@ -236,8 +264,8 @@ fn composer(s: &State) -> El {
     let mut area = col()
         .grow(1.)
         .min_w(0.)
-        .padding(22.)
-        .gap(14.)
+        .padding(18.)
+        .gap(9.)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -257,7 +285,8 @@ fn composer(s: &State) -> El {
                 .placeholder("https://example.com/file.zip", c(MUTED))
                 .return_inserts_newline(true)
                 .on_edit(|s: &mut State| &mut s.url)
-                .h(135.)
+                .h(93.)
+                .min_h(93.)
                 .w_full()
                 .padding(10.)
                 .fill(c(0xfffaea))
@@ -298,25 +327,256 @@ fn composer(s: &State) -> El {
                 )
                 .child(folder),
         );
-    if valid {
-        area = area.child(button(
+    if s.review_files {
+        area = col()
+            .grow(1.)
+            .min_w(0.)
+            .min_h(0.)
+            .padding(18.)
+            .gap(11.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                row()
+                    .items_center()
+                    .child(label(format!("Review {count} files"), 27., 850., INK))
+                    .child(space())
+                    .child(button("Back to links", false, |s| {
+                        s.review_files = false;
+                        s.editing_file = None;
+                    })),
+            )
+            .child(bold_rule())
+            .child(
+                label(
+                    "Edit any filename or choose an existing folder for that file.",
+                    12.,
+                    550.,
+                    MUTED,
+                )
+                .wrap(),
+            );
+    }
+    let mut secondary = row().items_center().gap(8.);
+    if let Some(suggestion) = crate::batch_suggestion::suggest_folder(&p.urls) {
+        let choice = suggestion.clone();
+        let selected = s.batch_folder.as_ref() == Some(&suggestion);
+        secondary = secondary
+            .child(
+                label(
+                    if selected {
+                        format!("Folder: {suggestion}")
+                    } else {
+                        format!("Suggested: {suggestion}")
+                    },
+                    12.,
+                    750.,
+                    INK,
+                )
+                .grow(1.)
+                .truncate(),
+            )
+            .child(button(
+                if selected { "Clear" } else { "Use folder" },
+                selected,
+                move |s| {
+                    s.batch_folder = if s.batch_folder.as_ref() == Some(&choice) {
+                        None
+                    } else {
+                        Some(choice.clone())
+                    };
+                },
+            ));
+    } else if let Some(folder) = &s.batch_folder {
+        secondary = secondary
+            .child(
+                label(format!("Folder: {folder}"), 12., 750., INK)
+                    .grow(1.)
+                    .truncate(),
+            )
+            .child(button("Clear", false, |s| s.batch_folder = None));
+    } else {
+        secondary = secondary.child(space());
+    }
+    if count > 0 && !s.review_files {
+        secondary = secondary.child(button("Review files →", false, |s| {
+            s.review_files = true;
+        }));
+    }
+    if s.review_files {
+        for (index, url) in p.urls.iter().enumerate() {
+            let raw = url.as_str().to_owned();
+            let default_name = State::default_file_name(url);
+            let draft = s.file_drafts.get(&raw);
+            let name = draft
+                .map(|d| d.name.text.clone())
+                .unwrap_or_else(|| default_name.clone());
+            let base = if let Some(folder) = &s.batch_folder {
+                std::path::PathBuf::from(&s.compose_dest.text)
+                    .join(folder)
+                    .display()
+                    .to_string()
+            } else {
+                s.compose_dest.text.clone()
+            };
+            let destination = draft
+                .map(|d| d.directory.text.trim())
+                .filter(|d| !d.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(base);
+            let active = s.editing_file.as_ref() == Some(&raw);
+            let edit_url = raw.clone();
+            area = area.child(
+                row()
+                    .min_h(42.)
+                    .items_center()
+                    .gap(8.)
+                    .child(icon(
+                        &std::path::Path::new(&name)
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_owned(),
+                        31.,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(3.)
+                            .child(label(name, 13., 800., INK).truncate())
+                            .child(meta(destination)),
+                    )
+                    .child(button(
+                        if active { "Done" } else { "Edit" },
+                        active,
+                        move |s| {
+                            if s.editing_file.as_ref() == Some(&edit_url) {
+                                s.editing_file = None;
+                            } else {
+                                s.edit_file(edit_url.clone(), &default_name);
+                            }
+                        },
+                    )),
+            );
+            if active {
+                if let Some(draft) = draft {
+                    let name_url = raw.clone();
+                    let dest_url = raw.clone();
+                    let pick_url = raw.clone();
+                    let clear_url = raw.clone();
+                    let pick = row()
+                        .h(37.)
+                        .min_h(37.)
+                        .px(10.)
+                        .center()
+                        .border(1., c(BORDER))
+                        .radius(6.)
+                        .hover_fill(c(0xede5cc))
+                        .child(label("Choose…", 13., 700., INK))
+                        .role("button")
+                        .focusable(true)
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            let directory = s
+                                .file_drafts
+                                .get(&pick_url)
+                                .map(|d| d.directory.text.trim())
+                                .filter(|v| !v.is_empty())
+                                .map(std::path::PathBuf::from)
+                                .unwrap_or_else(|| std::path::PathBuf::from(&s.compose_dest.text));
+                            let key = pick_url.clone();
+                            tx.open_folder(
+                                rune::FileDialogOptions {
+                                    title: "File destination".into(),
+                                    directory: Some(directory),
+                                    ..Default::default()
+                                },
+                                move |s: &mut State, result, _| {
+                                    if let (Ok(Some(path)), Some(d)) =
+                                        (result, s.file_drafts.get_mut(&key))
+                                    {
+                                        d.directory =
+                                            rune::TextEdit::new(path.to_string_lossy().as_ref());
+                                    }
+                                },
+                            );
+                        });
+                    area = area.child(
+                        col()
+                            .gap(7.)
+                            .padding(10.)
+                            .border(1., c(BORDER))
+                            .radius(6.)
+                            .child(label("Filename", 12., 750., INK))
+                            .child(input(
+                                &draft.name,
+                                &format!("file-name-{index}"),
+                                "Filename",
+                                move |s| {
+                                    &mut s
+                                        .file_drafts
+                                        .get_mut(&name_url)
+                                        .expect("visible draft")
+                                        .name
+                                },
+                            ))
+                            .child(label("Destination override (optional)", 12., 750., INK))
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(7.)
+                                    .child(
+                                        input(
+                                            &draft.directory,
+                                            &format!("file-dest-{index}"),
+                                            "Use batch folder",
+                                            move |s| {
+                                                &mut s
+                                                    .file_drafts
+                                                    .get_mut(&dest_url)
+                                                    .expect("visible draft")
+                                                    .directory
+                                            },
+                                        )
+                                        .grow(1.),
+                                    )
+                                    .child(pick),
+                            )
+                            .child(button("Use batch destination", false, move |s| {
+                                if let Some(d) = s.file_drafts.get_mut(&clear_url) {
+                                    d.directory = rune::TextEdit::new("");
+                                }
+                            })),
+                    );
+                }
+            }
+            area = area.child(rule());
+        }
+    }
+    let footer = if valid {
+        button(
             &format!(
                 "Enqueue {count} download{}",
                 if count == 1 { "" } else { "s" }
             ),
             true,
             State::add,
-        ))
-    } else {
-        area = area.child(
-            el().h(35.)
-                .center()
-                .radius(6.)
-                .fill(c(0xe4deca))
-                .child(label("Review links to enqueue", 13., 650., MUTED)),
         )
-    }
-    area
+    } else {
+        el().h(35.)
+            .center()
+            .radius(6.)
+            .fill(c(0xe4deca))
+            .child(label("Review links to enqueue", 13., 650., MUTED))
+    };
+    col()
+        .grow(1.)
+        .min_w(0.)
+        .min_h(0.)
+        .child(area.min_h(0.))
+        .child(rule())
+        .child(col().padding(10.).gap(7.).child(secondary).child(footer))
 }
 fn blocks(j: &Job) -> El {
     let fill = percent(j);
@@ -391,10 +651,12 @@ fn inspector(s: &State, j: &Job) -> El {
         samples.iter().sum::<f64>() / samples.len() as f64
     };
     let rate = samples.last().copied().unwrap_or(j.speed);
-    let speed = if j.status == Status::Downloading {
+    let speed = if j.status == Status::Downloading && rate > 0. {
         format!("{}/s", bytes(rate as u64))
+    } else if j.status == Status::Downloading {
+        "Starting".into()
     } else {
-        "—".into()
+        "Not active".into()
     };
     let eta = if rate > 0. && j.status == Status::Downloading {
         j.total
@@ -405,8 +667,12 @@ fn inspector(s: &State, j: &Job) -> El {
                 )
             })
             .unwrap_or("—".into())
+    } else if j.status == Status::Completed {
+        "Done".into()
+    } else if j.status == Status::Downloading {
+        "Estimating".into()
     } else {
-        "—".into()
+        "Not running".into()
     };
     let size = format!(
         "{} / {}",
@@ -432,7 +698,7 @@ fn inspector(s: &State, j: &Job) -> El {
                 .grow(1.),
             )
         }
-        _ => actions = actions.child(label(j.status.label(), 14., 750., INK).grow(1.)),
+        _ => {}
     }
     actions = actions
         .child(button("Reveal in Finder", false, move |s| s.reveal(&id2)).grow(1.))
@@ -468,7 +734,25 @@ fn inspector(s: &State, j: &Job) -> El {
                         .min_w(0.)
                         .gap(3.)
                         .child(label(j.name(), 28., 850., INK).truncate())
-                        .child(label(j.host(), 14., 550., MUTED).truncate()),
+                        .child(label(j.host(), 14., 550., MUTED).truncate())
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.)
+                                .child(el().size(8., 8.).radius(4.).fill(c(state_color(j.status))))
+                                .child(label(
+                                    if j.status == Status::Downloading
+                                        && j.total.is_some_and(|t| t > 0 && j.downloaded >= t)
+                                    {
+                                        "Finishing"
+                                    } else {
+                                        j.status.label()
+                                    },
+                                    15.,
+                                    800.,
+                                    state_color(j.status),
+                                )),
+                        ),
                 ),
         )
         .child(bold_rule())
@@ -493,7 +777,26 @@ fn inspector(s: &State, j: &Job) -> El {
                         .child(label(size.clone(), 16., 650., MUTED).truncate()),
                 ),
         )
-        .child(label("Downloaded bytes", 15., 800., INK))
+        .child(
+            row()
+                .items_center()
+                .gap(8.)
+                .child(label("Downloaded bytes", 15., 800., INK))
+                .child(space())
+                .child(
+                    label(
+                        if j.status == Status::Queued && s.hold_remaining() > 0 {
+                            "Waiting for scheduled start."
+                        } else {
+                            state_note(j.status)
+                        },
+                        11.,
+                        550.,
+                        MUTED,
+                    )
+                    .wrap(),
+                ),
+        )
         .child(blocks(j))
         .child(rule())
         .child(
@@ -538,7 +841,6 @@ fn inspector(s: &State, j: &Job) -> El {
                 .border(1., c(BORDER))
                 .radius(6.)
                 .child(meta(format!("Destination: {}", j.destination.display())))
-                .child(meta(format!("Status: {}", j.status.label())))
                 .child(meta(if j.batch.is_empty() {
                     "No batch label".into()
                 } else {
@@ -567,7 +869,10 @@ fn inspector(s: &State, j: &Job) -> El {
                 .child(
                     if !matches!(
                         j.status,
-                        Status::Completed | Status::Cancelled | Status::Pausing
+                        Status::Completed
+                            | Status::Cancelled
+                            | Status::Pausing
+                            | Status::Cancelling
                     ) {
                         button("Cancel transfer", false, move |s| s.cancel(&id3))
                     } else {
@@ -589,6 +894,8 @@ fn settings(s: &State) -> El {
         .min_w(0.)
         .padding(18.)
         .gap(15.)
+        .min_h(0.)
+        .scroll(ScrollSpec { stick_bottom: false })
         .child(label("Settings", 28., 850., INK))
         .child(bold_rule())
         .child(label("Default destination", 14., 750., INK))
@@ -634,6 +941,27 @@ fn settings(s: &State) -> El {
                 })),
         )
         .child(meta("Verified ranges only. One active file per origin."))
+        .child(rule())
+        .child(label("Bandwidth limit", 15., 800., INK))
+        .child(
+            row().gap(8.).items_center()
+                .child(button("Unlimited", s.bandwidth == 0, |s| s.set_bandwidth(0)))
+                .child(button("256 KB/s", s.bandwidth == 256*1024, |s| s.set_bandwidth(256*1024)))
+                .child(button("1 MB/s", s.bandwidth == 1024*1024, |s| s.set_bandwidth(1024*1024)))
+                .child(button("5 MB/s", s.bandwidth == 5*1024*1024, |s| s.set_bandwidth(5*1024*1024))),
+        )
+        .child(label("Shared across all transfers. Applies to payload, not network framing.", 12., 500., MUTED).wrap())
+        .child(rule())
+        .child(label("Scheduled starts", 15., 800., INK))
+        .child(label(if s.hold_remaining() > 0 {
+            format!("New transfers held until delay expires (about {} min).", s.hold_remaining().div_ceil(60))
+        } else { "New transfers start when a slot is available.".into() }, 12., 550., MUTED).wrap())
+        .child(row().gap(8.).items_center()
+            .child(button("Start now", s.hold_remaining()==0, |s| s.hold_starts(0)))
+            .child(button("In 15 min", false, |s| s.hold_starts(15)))
+            .child(button("In 1 hour", false, |s| s.hold_starts(60)))
+            .child(button("In 24 hours", false, |s| s.hold_starts(1440))))
+        .child(label("Active transfers are unaffected. BAM must stay open; restart never starts transfers automatically.", 12., 500., MUTED).wrap())
         .child(button("Save", true, |s| {
             if s.save() {
                 s.message = "Settings saved".into()
@@ -673,14 +1001,16 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
     let active = s
         .jobs
         .iter()
-        .filter(|j| matches!(j.status, Status::Downloading | Status::Pausing))
+        .filter(|j| {
+            matches!(
+                j.status,
+                Status::Downloading | Status::Pausing | Status::Cancelling
+            )
+        })
         .count();
     let waiting = s.jobs.iter().filter(|j| j.status == Status::Queued).count();
-    let paused = s
-        .jobs
-        .iter()
-        .filter(|j| matches!(j.status, Status::Paused | Status::Failed))
-        .count();
+    let paused = s.jobs.iter().filter(|j| j.status == Status::Paused).count();
+    let failed = s.jobs.iter().filter(|j| j.status == Status::Failed).count();
     let top = row()
         .h(49.)
         .w_full()
@@ -760,7 +1090,12 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
                     "Active",
                     jobs.iter()
                         .copied()
-                        .filter(|j| matches!(j.status, Status::Downloading | Status::Pausing))
+                        .filter(|j| {
+                            matches!(
+                                j.status,
+                                Status::Downloading | Status::Pausing | Status::Cancelling
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 ),
                 (
@@ -771,17 +1106,31 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
                         .collect(),
                 ),
                 (
-                    "Paused & failed",
+                    "Paused",
                     jobs.iter()
                         .copied()
-                        .filter(|j| matches!(j.status, Status::Paused | Status::Failed))
+                        .filter(|j| j.status == Status::Paused)
                         .collect(),
                 ),
                 (
-                    "Recent",
+                    "Failed",
                     jobs.iter()
                         .copied()
-                        .filter(|j| matches!(j.status, Status::Completed | Status::Cancelled))
+                        .filter(|j| j.status == Status::Failed)
+                        .collect(),
+                ),
+                (
+                    "Completed",
+                    jobs.iter()
+                        .copied()
+                        .filter(|j| j.status == Status::Completed)
+                        .collect(),
+                ),
+                (
+                    "Cancelled",
+                    jobs.iter()
+                        .copied()
+                        .filter(|j| j.status == Status::Cancelled)
                         .collect(),
                 ),
             ] {
@@ -885,7 +1234,13 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .items_center()
             .gap(13.)
             .child(label(
-                format!("{active} active · {waiting} waiting · {paused} paused"),
+                if failed > 0 {
+                    format!(
+                        "{active} active · {waiting} waiting · {paused} paused · {failed} failed"
+                    )
+                } else {
+                    format!("{active} active · {waiting} waiting · {paused} paused")
+                },
                 12.,
                 800.,
                 INK,
