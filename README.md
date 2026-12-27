@@ -46,4 +46,4 @@ A stalled connection may take up to the blocking client's 120-second read timeou
 
 ## Feature roadmap
 
-See [BAM feature scope](docs/features.md) for the FDM comparison and current limitations.
+See [BAM feature scope](docs/features.md) for current capabilities, limitations, and planned improvements.
