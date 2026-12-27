@@ -67,63 +67,7 @@ fn input(
         .single_line()
         .align_y(rune::Align::Center)
 }
-fn icon(ext: &str, size: f32) -> El {
-    let ext = ext.to_uppercase();
-    let icon_label = format!("{ext} file");
-    canvas_with(move |sz, _| {
-        let w = sz[0];
-        let h = sz[1];
-        let x = w * 0.17;
-        let right = w * 0.83;
-        let fold = w * 0.59;
-        let t = h * 0.08;
-        let bottom = h * 0.88;
-        let yfold = h * 0.29;
-        let mut s = Shape::new()
-            .stroke(
-                vec![
-                    [x, t],
-                    [fold, t],
-                    [right, yfold],
-                    [right, bottom],
-                    [x, bottom],
-                    [x, t],
-                ],
-                2.3,
-                c(INK),
-            )
-            .stroke(vec![[fold, t], [fold, yfold], [right, yfold]], 1.9, c(INK));
-        if matches!(ext.as_str(), "ZIP" | "GZ" | "TAR" | "7Z") {
-            for i in 0..5 {
-                let y = h * 0.25 + i as f32 * h * 0.083;
-                let a = if i % 2 == 0 { w * 0.43 } else { w * 0.49 };
-                s = s.stroke(vec![[a, y], [a + w * 0.09, y]], 2.2, c(INK));
-            }
-        } else if ext == "ISO" {
-            let p = (0..28)
-                .map(|i| {
-                    let a = i as f32 * std::f32::consts::TAU / 27.;
-                    [w * 0.5 + w * 0.18 * a.cos(), h * 0.59 + w * 0.18 * a.sin()]
-                })
-                .collect::<Vec<_>>();
-            s = s.stroke(p, 1.8, c(INK));
-        } else {
-            let y = h * 0.62;
-            let a = w * 0.30;
-            let b = w * 0.70;
-            s = s
-                .stroke(
-                    vec![[a, y], [b, y], [b, h * 0.76], [a, h * 0.76], [a, y]],
-                    1.8,
-                    c(INK),
-                )
-                .stroke(vec![[a, y + h * 0.06], [b, y + h * 0.06]], 1.3, c(INK));
-        }
-        s
-    })
-    .size(size, size)
-    .label(icon_label)
-}
+use crate::files::{Kind, icon};
 fn file_ext(j: &Job) -> String {
     j.destination
         .extension()
@@ -227,21 +171,152 @@ fn receipt(j: &Job, selected: bool) -> El {
         })
 }
 fn group(title: &str, jobs: Vec<&Job>, s: &State) -> El {
-    let mut g = col().w_full().gap(7.).child(
+    let name = title.to_owned();
+    let collapsed = s.collapsed.contains(title);
+    let mut g = col().w_full().gap(6.).child(
         row()
             .items_center()
-            .gap(9.)
-            .child(label(format!("{title} ({})", jobs.len()), 19., 850., INK))
-            .child(el().grow(1.).h(2.).fill(c(INK))),
+            .gap(7.)
+            .child(label(if collapsed { "▸" } else { "▾" }, 12., 700., INK))
+            .child(label(format!("{title} ({})", jobs.len()), 16., 800., INK).truncate())
+            .child(el().grow(1.).h(1.5).fill(c(INK)))
+            .role("button")
+            .focusable(true)
+            .on_press(move |s: &mut State| {
+                if !s.collapsed.remove(&name) {
+                    s.collapsed.insert(name.clone());
+                }
+            }),
     );
-    if jobs.is_empty() {
-        g = g.child(meta("Nothing here"))
-    } else {
+    if !collapsed {
         for j in jobs {
             g = g.child(receipt(j, s.selected.as_ref() == Some(&j.id)))
         }
     }
     g
+}
+fn composer(s: &State) -> El {
+    let p = s.batch_preview();
+    let count = p.urls.len();
+    let valid = count > 0 && p.invalid == 0 && p.duplicates == 0 && !p.overflow;
+    let note = if p.overflow {
+        format!(
+            "Maximum {} links / 128 KB per batch",
+            crate::queue::MAX_BATCH
+        )
+    } else {
+        format!(
+            "{count} valid   ·   {} invalid   ·   {} duplicates",
+            p.invalid, p.duplicates
+        )
+    };
+    let folder = row()
+        .h(37.)
+        .px(12.)
+        .center()
+        .radius(6.)
+        .border(1., c(BORDER))
+        .fill(c(PAPER))
+        .hover_fill(c(0xede5cc))
+        .child(label("Choose…", 13., 700., INK))
+        .role("button")
+        .focusable(true)
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            let options = rune::FileDialogOptions {
+                title: "Download destination".into(),
+                directory: Some(std::path::PathBuf::from(&s.compose_dest.text)),
+                ..Default::default()
+            };
+            tx.open_folder(options, |s: &mut State, result, _| {
+                if let Ok(Some(path)) = result {
+                    s.compose_dest = rune::TextEdit::new(path.to_string_lossy().as_ref());
+                }
+            });
+        });
+    let mut area = col()
+        .grow(1.)
+        .min_w(0.)
+        .padding(22.)
+        .gap(14.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            row()
+                .items_center()
+                .child(label("Add downloads", 29., 850., INK))
+                .child(space())
+                .child(button("Cancel", false, |s| s.show_add = false)),
+        )
+        .child(bold_rule())
+        .child(label("Download links", 14., 750., INK))
+        .child(meta("Paste one HTTP or HTTPS link per line."))
+        .child(
+            text_input(&s.url, TextStyle::new(12., 500.).mono())
+                .key("url")
+                .placeholder("https://example.com/file.zip", c(MUTED))
+                .return_inserts_newline(true)
+                .on_edit(|s: &mut State| &mut s.url)
+                .h(135.)
+                .w_full()
+                .padding(10.)
+                .fill(c(0xfffaea))
+                .border(1.5, c(INK))
+                .radius(6.)
+                .color(c(INK)),
+        )
+        .child(label(
+            note,
+            12.,
+            650.,
+            if p.invalid > 0 || p.duplicates > 0 || p.overflow {
+                RED
+            } else {
+                MUTED
+            },
+        ))
+        .child(label("Batch label (optional)", 14., 750., INK))
+        .child(input(
+            &s.batch_label,
+            "batch-label",
+            "e.g. Studio assets",
+            |s| &mut s.batch_label,
+        ))
+        .child(label("Destination", 14., 750., INK))
+        .child(
+            row()
+                .items_center()
+                .gap(8.)
+                .child(
+                    input(
+                        &s.compose_dest,
+                        "compose-dest",
+                        "Absolute folder path",
+                        |s| &mut s.compose_dest,
+                    )
+                    .grow(1.),
+                )
+                .child(folder),
+        );
+    if valid {
+        area = area.child(button(
+            &format!(
+                "Enqueue {count} download{}",
+                if count == 1 { "" } else { "s" }
+            ),
+            true,
+            State::add,
+        ))
+    } else {
+        area = area.child(
+            el().h(35.)
+                .center()
+                .radius(6.)
+                .fill(c(0xe4deca))
+                .child(label("Review links to enqueue", 13., 650., MUTED)),
+        )
+    }
+    area
 }
 fn blocks(j: &Job) -> El {
     let fill = percent(j);
@@ -464,6 +539,30 @@ fn inspector(s: &State, j: &Job) -> El {
                 .radius(6.)
                 .child(meta(format!("Destination: {}", j.destination.display())))
                 .child(meta(format!("Status: {}", j.status.label())))
+                .child(meta(if j.batch.is_empty() {
+                    "No batch label".into()
+                } else {
+                    format!("Batch: {}", j.batch)
+                }))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.)
+                        .child(meta("Priority"))
+                        .child(space())
+                        .child(button("Low", j.priority == 0, {
+                            let id = j.id.clone();
+                            move |s| s.set_priority(&id, 0)
+                        }))
+                        .child(button("Normal", j.priority == 1, {
+                            let id = j.id.clone();
+                            move |s| s.set_priority(&id, 1)
+                        }))
+                        .child(button("High", j.priority == 2, {
+                            let id = j.id.clone();
+                            move |s| s.set_priority(&id, 2)
+                        })),
+                )
                 .child(meta("Source URL query is kept private."))
                 .child(
                     if !matches!(
@@ -571,26 +670,17 @@ fn halftone() -> El {
     .h(20.)
 }
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
-    let active: Vec<_> = s
+    let active = s
         .jobs
         .iter()
-        .filter(|j| {
-            matches!(
-                j.status,
-                Status::Downloading | Status::Paused | Status::Pausing | Status::Failed
-            )
-        })
-        .collect();
-    let waiting: Vec<_> = s
+        .filter(|j| matches!(j.status, Status::Downloading | Status::Pausing))
+        .count();
+    let waiting = s.jobs.iter().filter(|j| j.status == Status::Queued).count();
+    let paused = s
         .jobs
         .iter()
-        .filter(|j| j.status == Status::Queued)
-        .collect();
-    let recent: Vec<_> = s
-        .jobs
-        .iter()
-        .filter(|j| matches!(j.status, Status::Completed | Status::Cancelled))
-        .collect();
+        .filter(|j| matches!(j.status, Status::Paused | Status::Failed))
+        .count();
     let top = row()
         .h(49.)
         .w_full()
@@ -602,102 +692,196 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(el().size(31., 31.).pixels(&s.logo))
         .child(label("BAM", 23., 900., INK))
         .child(space())
-        .child(button(
-            if s.show_add {
-                "− Add  ⌘N"
-            } else {
-                "+ Add  ⌘N"
-            },
-            true,
-            |s| {
-                s.tab = 0;
-                s.show_add = !s.show_add;
-            },
-        ))
-        .child(button("Ⅱ", false, State::pause_all).label("Pause all transfers"))
-        .child(button("⚙", false, |s| {
-            s.tab = if s.tab == 3 { 0 } else { 3 };
-        }));
-    let left = col()
+        .child(button("+ Add  ⌘N", true, |s| s.open_add()))
+        .child(
+            button("Ⅱ", false, State::pause_all)
+                .label("Pause all transfers")
+                .disabled(active + waiting == 0),
+        )
+        .child(
+            button("▶", false, State::resume_all)
+                .label("Resume all paused transfers")
+                .disabled(paused == 0),
+        )
+        .child(
+            button("⚙", false, |s| {
+                s.show_add = false;
+                s.tab = if s.tab == 3 { 0 } else { 3 };
+            })
+            .label("Settings"),
+        );
+    let mut left = col()
         .w(305.)
         .min_h(0.)
         .padding(12.)
-        .gap(15.)
+        .gap(10.)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        })
-        .child(group("Active", active.clone(), s))
-        .child(group("Waiting", waiting.clone(), s))
-        .child(group("Recent", recent, s));
+        });
+    if !s.jobs.is_empty() {
+        left = left
+            .child(
+                input(&s.query, "search", "Search files, hosts, batches…", |s| {
+                    &mut s.query
+                })
+                .h(33.),
+            )
+            .child(
+                row()
+                    .gap(5.)
+                    .child(
+                        button("Status", s.grouping == 0, |s| {
+                            s.grouping = 0;
+                            s.collapsed.clear()
+                        })
+                        .grow(1.),
+                    )
+                    .child(
+                        button("Type", s.grouping == 1, |s| {
+                            s.grouping = 1;
+                            s.collapsed.clear()
+                        })
+                        .grow(1.),
+                    )
+                    .child(
+                        button("Batch", s.grouping == 2, |s| {
+                            s.grouping = 2;
+                            s.collapsed.clear()
+                        })
+                        .grow(1.),
+                    ),
+            );
+        let jobs: Vec<_> = s.jobs.iter().filter(|j| s.matches_query(j)).collect();
+        if jobs.is_empty() {
+            left = left.child(meta("No matching downloads"))
+        } else if s.grouping == 0 {
+            for (title, items) in [
+                (
+                    "Active",
+                    jobs.iter()
+                        .copied()
+                        .filter(|j| matches!(j.status, Status::Downloading | Status::Pausing))
+                        .collect::<Vec<_>>(),
+                ),
+                (
+                    "Waiting",
+                    jobs.iter()
+                        .copied()
+                        .filter(|j| j.status == Status::Queued)
+                        .collect(),
+                ),
+                (
+                    "Paused & failed",
+                    jobs.iter()
+                        .copied()
+                        .filter(|j| matches!(j.status, Status::Paused | Status::Failed))
+                        .collect(),
+                ),
+                (
+                    "Recent",
+                    jobs.iter()
+                        .copied()
+                        .filter(|j| matches!(j.status, Status::Completed | Status::Cancelled))
+                        .collect(),
+                ),
+            ] {
+                if !items.is_empty() {
+                    left = left.child(group(title, items, s));
+                }
+            }
+        } else {
+            let mut groups = std::collections::BTreeMap::<String, Vec<&Job>>::new();
+            for j in jobs {
+                let title = if s.grouping == 1 {
+                    Kind::from_extension(&file_ext(j)).title().to_owned()
+                } else if j.batch.is_empty() {
+                    "No batch".into()
+                } else {
+                    j.batch.clone()
+                };
+                groups.entry(title).or_default().push(j)
+            }
+            for (title, items) in groups {
+                left = left.child(group(&title, items, s));
+            }
+        }
+    } else {
+        left = left
+            .child(label("Transfers", 17., 800., INK))
+            .child(bold_rule())
+            .child(meta("Your downloads will appear here."));
+    }
     let selected = s
         .selected
         .as_ref()
-        .and_then(|id| s.jobs.iter().find(|j| &j.id == id))
-        .or_else(|| s.jobs.first());
-    let right = if s.tab == 3 {
+        .and_then(|id| s.jobs.iter().find(|j| &j.id == id && s.matches_query(j)))
+        .or_else(|| s.jobs.iter().find(|j| s.matches_query(j)));
+    let right = if s.show_add {
+        composer(s)
+    } else if s.tab == 3 {
         settings(s)
     } else if let Some(j) = selected {
         inspector(s, j)
+    } else if !s.jobs.is_empty() {
+        col()
+            .grow(1.)
+            .center()
+            .child(label("No matching downloads", 20., 750., INK))
+            .child(meta("Try a different search."))
     } else {
         col()
             .grow(1.)
             .center()
-            .gap(10.)
+            .gap(7.)
             .padding(24.)
-            .child(el().size(105., 105.).pixels(&s.logo))
-            .child(label("Ready when you are.", 27., 850., INK))
+            .child(el().size(215., 215.).pixels(&s.empty_art))
+            .child(label("Nothing flying yet.", 26., 850., INK))
             .child(label(
-                "Add a link to start your first download.",
-                14.,
+                "Use + Add to queue your first download.",
+                13.,
                 500.,
                 MUTED,
             ))
-            .child(button("+ Add download", true, |s| s.show_add = true))
     };
     let mut root = col()
         .w_full()
         .h_full()
         .fill(c(PAPER))
         .child(top)
-        .child(rule());
-    if s.show_add {
-        root = root
-            .child(
-                row()
-                    .gap(8.)
-                    .items_center()
-                    .px(13.)
-                    .py(8.)
-                    .child(
-                        input(&s.url, "url", "Paste HTTP(S) download URL…", |s| {
-                            &mut s.url
-                        })
-                        .grow(1.),
-                    )
-                    .child(button("Download", true, State::add)),
-            )
-            .child(rule())
-    }
-    root = root.child(
-        row()
-            .grow(1.)
-            .min_h(0.)
-            .child(left)
-            .child(el().w(1.).h_full().fill(c(INK)))
-            .child(right),
-    );
+        .child(rule())
+        .child(
+            row()
+                .grow(1.)
+                .min_h(0.)
+                .child(left)
+                .child(el().w(1.).h_full().fill(c(INK)))
+                .child(right),
+        );
     if !s.message.is_empty() {
-        root = root.child(label(&s.message, 12., 650., RED).wrap().padding(6.));
+        root = root.child(
+            label(
+                &s.message,
+                12.,
+                650.,
+                if s.message.ends_with("added") {
+                    INK
+                } else {
+                    RED
+                },
+            )
+            .wrap()
+            .padding(6.),
+        );
     }
     root.child(rule()).child(
         row()
             .h(36.)
             .px(13.)
             .items_center()
-            .gap(17.)
+            .gap(13.)
             .child(label(
-                format!("{} active  ·  {} queued", active.len(), waiting.len()),
-                13.,
+                format!("{active} active · {waiting} waiting · {paused} paused"),
+                12.,
                 800.,
                 INK,
             ))

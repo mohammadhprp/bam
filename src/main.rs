@@ -1,4 +1,5 @@
 mod engine;
+mod files;
 mod queue;
 mod segment;
 mod ui;
@@ -7,8 +8,7 @@ use rune::{App, AppSpec, Key, KeyEvent, Tx};
 fn key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     match e.key {
         Key::Command('n') => {
-            s.tab = 0;
-            s.show_add = true;
+            s.open_add();
             tx.focus("url", false);
             true
         }
@@ -17,8 +17,8 @@ fn key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             tx.quit();
             true
         }
-        Key::Enter if s.show_add && !s.url.text.trim().is_empty() => {
-            s.add();
+        Key::Escape if s.show_add => {
+            s.show_add = false;
             true
         }
         _ => false,

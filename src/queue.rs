@@ -2,7 +2,7 @@ use crate::engine::{self, CANCEL, Outcome, PAUSE, Progress, RUN, Request};
 use rune::TextEdit;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -41,6 +41,10 @@ impl Status {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
+    #[serde(default)]
+    pub batch: String,
+    #[serde(default = "normal_priority")]
+    pub priority: u8,
     pub url: String,
     pub destination: PathBuf,
     pub status: Status,
@@ -49,6 +53,9 @@ pub struct Job {
     pub error: String,
     #[serde(skip)]
     pub speed: f64,
+}
+fn normal_priority() -> u8 {
+    1
 }
 impl Job {
     pub fn name(&self) -> &str {
@@ -86,7 +93,13 @@ struct Work {
 }
 pub struct State {
     pub logo: rune::Pixels,
+    pub empty_art: rune::Pixels,
     pub show_add: bool,
+    pub compose_dest: TextEdit,
+    pub batch_label: TextEdit,
+    pub query: TextEdit,
+    pub grouping: u8,
+    pub collapsed: HashSet<String>,
     pub details: bool,
     pub demo: bool,
     pub job_history: HashMap<String, Vec<f64>>,
@@ -156,8 +169,11 @@ impl State {
         let demo = std::env::args().any(|a| a == "--demo");
         let icon = rune::TrayIcon::from_png_resized(include_bytes!("../assets/icon.png"), 160)
             .expect("BAM icon");
+        let art =
+            rune::TrayIcon::from_png_resized(include_bytes!("../assets/empty-state.png"), 480)
+                .expect("BAM empty art");
         let meter_last = jobs.iter().map(|j| j.downloaded).sum();
-        let show_add = jobs.is_empty();
+        let show_add = false;
         let selected = jobs.first().map(|j| j.id.clone());
         let job_history = if demo {
             let mut h = HashMap::new();
@@ -176,11 +192,21 @@ impl State {
         };
         Self {
             show_add,
+            compose_dest: TextEdit::new(if demo {
+                "/Downloads"
+            } else {
+                destination.to_str().unwrap_or("/Downloads")
+            }),
+            batch_label: TextEdit::new(""),
+            query: TextEdit::new(""),
+            grouping: 0,
+            collapsed: HashSet::new(),
             details: false,
             demo,
             job_history,
             job_last: HashMap::new(),
             logo: rune::Pixels::from_rgba(icon.width, icon.height, icon.rgba),
+            empty_art: rune::Pixels::from_rgba(art.width, art.height, art.rgba),
             history: if demo {
                 vec![
                     2.3e6, 3.4e6, 3.1e6, 5.6e6, 7.2e6, 6.9e6, 7.4e6, 8.2e6, 5.4e6, 9.0e6, 8.3e6,
@@ -210,59 +236,118 @@ impl State {
             last_save: Instant::now(),
         }
     }
+    pub fn open_add(&mut self) {
+        self.tab = 0;
+        self.show_add = true;
+        self.compose_dest = TextEdit::new(&self.destination.text);
+        self.message.clear();
+    }
+    pub fn batch_preview(&self) -> BatchPreview {
+        parse_batch(&self.url.text, &self.jobs)
+    }
     pub fn add(&mut self) {
         if self.store.is_none() {
             self.message = "Queue storage unavailable; open BAM normally".into();
             return;
         }
-        let u = match engine::validate_url(&self.url.text) {
-            Ok(u) => u,
-            Err(e) => {
-                self.message = e;
-                return;
-            }
-        };
-        let dir = PathBuf::from(self.destination.text.trim());
+        let parsed = self.batch_preview();
+        if parsed.urls.is_empty() || parsed.invalid > 0 || parsed.duplicates > 0 || parsed.overflow
+        {
+            self.message = "Review the links first. Remove invalid or duplicate entries.".into();
+            return;
+        }
+        let dir = PathBuf::from(self.compose_dest.text.trim());
         if !dir.is_absolute() || !dir.is_dir() {
             self.message = "Choose an existing absolute destination folder".into();
             return;
         }
-        let mut dest = engine::unique_path(&dir, &engine::safe_name(&u));
-        if self
+        let mut reserved = self
             .jobs
             .iter()
-            .any(|j| j.destination == dest && !matches!(j.status, Status::Cancelled))
-        {
-            dest = dir.join(format!(
-                "{}-{}",
-                uuid::Uuid::new_v4(),
-                engine::safe_name(&u)
-            ))
+            .filter(|j| j.status != Status::Cancelled)
+            .map(|j| j.destination.clone())
+            .collect::<HashSet<_>>();
+        let batch = self
+            .batch_label
+            .text
+            .trim()
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let mut created = Vec::new();
+        let count = parsed.urls.len();
+        for url in parsed.urls {
+            let name = engine::safe_name(&url);
+            let dest = reserve_path(&dir, &name, &mut reserved);
+            let id = uuid::Uuid::new_v4().to_string();
+            created.push(id.clone());
+            self.jobs.insert(
+                0,
+                Job {
+                    id,
+                    batch: batch.clone(),
+                    priority: 1,
+                    url: url.into(),
+                    destination: dest,
+                    status: Status::Queued,
+                    downloaded: 0,
+                    total: None,
+                    error: String::new(),
+                    speed: 0.,
+                },
+            );
         }
-        let id = uuid::Uuid::new_v4().to_string();
-        self.jobs.insert(
-            0,
-            Job {
-                id: id.clone(),
-                url: u.into(),
-                destination: dest,
-                status: Status::Queued,
-                downloaded: 0,
-                total: None,
-                error: String::new(),
-                speed: 0.,
-            },
-        );
-        self.selected = Some(id);
+        if !self.save() {
+            let ids = created.into_iter().collect::<HashSet<_>>();
+            self.jobs.retain(|j| !ids.contains(&j.id));
+            self.message = "Queue not saved. No downloads started.".into();
+            return;
+        }
+        self.selected = created.first().cloned();
         self.url = TextEdit::new("");
+        self.batch_label = TextEdit::new("");
         self.show_add = false;
-        self.message.clear();
         self.tab = 0;
+        self.message = format!(
+            "{count} download{} added",
+            if count == 1 { "" } else { "s" }
+        );
+        self.schedule();
+    }
+    pub fn set_priority(&mut self, id: &str, p: u8) {
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+            j.priority = p.min(2);
+        }
+        self.save();
+    }
+    pub fn resume_all(&mut self) {
+        for j in &mut self.jobs {
+            if matches!(j.status, Status::Paused | Status::Failed) {
+                if j.destination.exists() {
+                    j.status = Status::Failed;
+                    j.error = "Destination already exists; existing file kept".into()
+                } else {
+                    j.status = Status::Queued;
+                    j.error.clear()
+                }
+            }
+        }
         if self.save() {
             self.schedule();
-        } else if let Some(j) = self.jobs.first_mut() {
-            j.status = Status::Paused;
+        } else {
+            for j in &mut self.jobs {
+                if j.status == Status::Queued {
+                    j.status = Status::Paused
+                }
+            }
         }
+    }
+    pub fn matches_query(&self, j: &Job) -> bool {
+        let q = self.query.text.trim().to_lowercase();
+        q.is_empty()
+            || j.name().to_lowercase().contains(&q)
+            || j.host().to_lowercase().contains(&q)
+            || j.batch.to_lowercase().contains(&q)
     }
     pub fn pause(&mut self, id: &str) {
         if let Some(w) = self.work.get(id) {
@@ -337,10 +422,7 @@ impl State {
                 .filter(|j| self.work.contains_key(&j.id))
                 .filter_map(|j| Self::origin(&j.url))
                 .collect();
-            let Some(index) = self.jobs.iter().rposition(|j| {
-                j.status == Status::Queued
-                    && !busy.contains(&Self::origin(&j.url).unwrap_or_default())
-            }) else {
+            let Some(index) = pending_index(&self.jobs, &busy) else {
                 break;
             };
             if self.work.is_empty() {
@@ -574,6 +656,93 @@ impl State {
         false
     }
 }
+fn pending_index(jobs: &[Job], busy: &[String]) -> Option<usize> {
+    jobs.iter()
+        .enumerate()
+        .filter(|(_, j)| {
+            j.status == Status::Queued && !busy.contains(&State::origin(&j.url).unwrap_or_default())
+        })
+        .max_by_key(|(i, j)| (j.priority, *i))
+        .map(|(i, _)| i)
+}
+pub const MAX_BATCH: usize = 64;
+pub struct BatchPreview {
+    pub urls: Vec<url::Url>,
+    pub invalid: usize,
+    pub duplicates: usize,
+    pub overflow: bool,
+}
+fn parse_batch(text: &str, jobs: &[Job]) -> BatchPreview {
+    let mut out = BatchPreview {
+        urls: vec![],
+        invalid: 0,
+        duplicates: 0,
+        overflow: false,
+    };
+    if text.len() > 128 * 1024 {
+        out.overflow = true;
+        return out;
+    }
+    let mut seen = jobs
+        .iter()
+        .filter(|j| !matches!(j.status, Status::Completed | Status::Cancelled))
+        .filter_map(|j| engine::validate_url(&j.url).ok())
+        .map(|mut u| {
+            u.set_fragment(None);
+            u.to_string()
+        })
+        .collect::<HashSet<_>>();
+    for (i, line) in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .enumerate()
+    {
+        if i >= MAX_BATCH {
+            out.overflow = true;
+            break;
+        }
+        if line.len() > 8192 {
+            out.invalid += 1;
+            continue;
+        }
+        match engine::validate_url(line) {
+            Ok(mut u) => {
+                u.set_fragment(None);
+                if !seen.insert(u.to_string()) {
+                    out.duplicates += 1;
+                } else {
+                    out.urls.push(u);
+                }
+            }
+            Err(_) => out.invalid += 1,
+        }
+    }
+    out
+}
+fn reserve_path(dir: &std::path::Path, name: &str, reserved: &mut HashSet<PathBuf>) -> PathBuf {
+    let path = engine::unique_path(dir, name);
+    if reserved.insert(path.clone()) {
+        return path;
+    }
+    let p = std::path::Path::new(name);
+    let stem = p.file_stem().and_then(|v| v.to_str()).unwrap_or("download");
+    let ext = p.extension().and_then(|v| v.to_str());
+    for i in 1..10000 {
+        let name = if let Some(e) = ext {
+            format!("{stem} ({i}).{e}")
+        } else {
+            format!("{stem} ({i})")
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() && reserved.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    let candidate = dir.join(format!("{}-{name}", uuid::Uuid::new_v4()));
+    reserved.insert(candidate.clone());
+    candidate
+}
 fn demo_jobs() -> Vec<Job> {
     [
         (
@@ -602,6 +771,12 @@ fn demo_jobs() -> Vec<Job> {
     .into_iter()
     .map(|(name, status, downloaded, total, speed)| Job {
         id: uuid::Uuid::new_v4().to_string(),
+        batch: if name == "reference-kit.zip" {
+            "Reference".into()
+        } else {
+            "Studio assets".into()
+        },
+        priority: 1,
         url: format!("https://downloads.example.invalid/{name}"),
         destination: PathBuf::from(format!("/Downloads/{name}")),
         status,
@@ -628,6 +803,77 @@ pub fn bytes(n: u64) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn priority_never_bypasses_busy_origin_and_preserves_fifo_ties() {
+        let mut jobs = demo_jobs();
+        for j in &mut jobs {
+            j.status = Status::Queued;
+            j.priority = 1
+        }
+        jobs[0].priority = 2;
+        jobs[0].url = "https://busy.invalid/a".into();
+        jobs[1].priority = 2;
+        jobs[1].url = "https://next.invalid/a".into();
+        assert_eq!(pending_index(&jobs, &[]), Some(1));
+        assert_eq!(
+            pending_index(&jobs, &["https://next.invalid".into()]),
+            Some(0)
+        );
+        assert_eq!(
+            pending_index(
+                &jobs,
+                &["https://next.invalid".into(), "https://busy.invalid".into()]
+            ),
+            Some(3)
+        );
+    }
+    #[test]
+    fn batch_validation_is_bounded_deduped_and_preserves_query() {
+        let jobs = demo_jobs();
+        let p = parse_batch(
+            "https://example.invalid/a.zip?token=1#one
+https://example.invalid/a.zip?token=1#two
+https://example.invalid/a.zip?token=2
+file:///etc/passwd
+https://downloads.example.invalid/DaVinci_Resolve.dmg",
+            &jobs,
+        );
+        assert_eq!(p.urls.len(), 2);
+        assert_eq!(p.invalid, 1);
+        assert_eq!(p.duplicates, 2);
+        assert_eq!(p.urls[0].query(), Some("token=1"));
+        assert!(p.urls[0].fragment().is_none());
+        let many = (0..MAX_BATCH + 1)
+            .map(|i| format!("https://example.invalid/{i}"))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        assert!(parse_batch(&many, &[]).overflow);
+    }
+    #[test]
+    fn batch_paths_reserve_existing_and_pending_names() {
+        let dir = std::env::temp_dir().join(format!("bam-batch-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("file.zip"), b"keep").unwrap();
+        let mut seen = HashSet::new();
+        let a = reserve_path(&dir, "file.zip", &mut seen);
+        let b = reserve_path(&dir, "file.zip", &mut seen);
+        assert_ne!(a, b);
+        assert_ne!(a, dir.join("file.zip"));
+        assert_eq!(fs::read(dir.join("file.zip")).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn old_queue_records_default_to_untagged_normal_priority() {
+        let mut v = serde_json::to_value(demo_jobs()[0].clone()).unwrap();
+        v.as_object_mut().unwrap().remove("batch");
+        v.as_object_mut().unwrap().remove("priority");
+        let j: Job = serde_json::from_value(v).unwrap();
+        assert!(j.batch.is_empty());
+        assert_eq!(j.priority, 1);
+    }
     #[test]
     fn speed_history_is_per_transfer_bounded_and_never_fabricated() {
         let mut s = State::new();

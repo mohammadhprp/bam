@@ -43,3 +43,7 @@ On Apple Silicon, 4,194,311-byte synthetic file, byte-for-byte verified:
 - One million scalar plan widths: Rust 0.539 ms; validated Blood 5.861 ms. The optional Blood path is slower for this tiny kernel; it is an experimental integration, not the source of transfer acceleration.
 
 A stalled connection may take up to the blocking client's 120-second read timeout to acknowledge a pause; no fixed total transfer deadline is applied.
+
+## Feature roadmap
+
+See [BAM feature scope](docs/features.md) for the FDM comparison and current limitations.
