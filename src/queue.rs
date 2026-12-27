@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread,
@@ -41,12 +41,21 @@ impl Status {
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
+pub struct MirrorConfig {
+    pub urls: Vec<String>,
+    pub sha256: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
     #[serde(default)]
     pub batch: String,
     #[serde(default = "normal_priority")]
     pub priority: u8,
+    #[serde(default)]
+    pub mirror: Option<MirrorConfig>,
+    #[serde(default)]
+    pub connections: Option<usize>,
     pub url: String,
     pub destination: PathBuf,
     pub status: Status,
@@ -77,7 +86,10 @@ impl Job {
             url: self.url.clone(),
             destination: self.destination.clone(),
             id: self.id.clone(),
-            segments,
+            segments: self
+                .connections
+                .filter(|v| matches!(v, 1 | 2 | 4))
+                .unwrap_or(segments),
         }
     }
 }
@@ -97,6 +109,15 @@ struct Work {
     latest: Arc<Mutex<Option<Progress>>>,
     result: mpsc::Receiver<Outcome>,
 }
+enum WorkflowResult {
+    Archive(Result<crate::workflows::ArchiveSummary, crate::workflows::WorkflowError>),
+    Conversion(Result<PathBuf, crate::workflows::WorkflowError>),
+}
+struct WorkflowTask {
+    id: String,
+    receiver: mpsc::Receiver<WorkflowResult>,
+    cancel: Arc<AtomicBool>,
+}
 pub struct FileDraft {
     pub name: TextEdit,
     pub directory: TextEdit,
@@ -107,6 +128,8 @@ pub struct State {
     pub show_add: bool,
     pub compose_dest: TextEdit,
     pub batch_label: TextEdit,
+    pub mirror_mode: bool,
+    pub mirror_sha: TextEdit,
     pub batch_folder: Option<String>,
     pub file_drafts: HashMap<String, FileDraft>,
     pub editing_file: Option<String>,
@@ -115,6 +138,9 @@ pub struct State {
     pub grouping: u8,
     pub collapsed: HashSet<String>,
     pub details: bool,
+    pub archive_summary: Option<(String, crate::workflows::ArchiveSummary)>,
+    workflow: Option<WorkflowTask>,
+    local_control: Option<crate::integration::Control>,
     pub demo: bool,
     pub job_history: HashMap<String, Vec<f64>>,
     job_last: HashMap<String, u64>,
@@ -222,6 +248,8 @@ impl State {
                 destination.to_str().unwrap_or("/Downloads")
             }),
             batch_label: TextEdit::new(""),
+            mirror_mode: false,
+            mirror_sha: TextEdit::new(""),
             batch_folder: None,
             file_drafts: HashMap::new(),
             editing_file: None,
@@ -230,6 +258,9 @@ impl State {
             grouping: 0,
             collapsed: HashSet::new(),
             details: false,
+            archive_summary: None,
+            workflow: None,
+            local_control: None,
             demo,
             job_history,
             job_last: HashMap::new(),
@@ -309,6 +340,23 @@ impl State {
             return;
         }
         let dir = PathBuf::from(self.compose_dest.text.trim());
+        let mirror = if self.mirror_mode {
+            if let Err(e) = crate::mirrors::MirrorSet::parse(&self.url.text, &self.mirror_sha.text)
+            {
+                self.message = e.message().into();
+                return;
+            }
+            if parsed.urls.len() < 2 || parsed.urls.len() > 8 {
+                self.message = "A verified set needs two to eight distinct HTTP(S) links.".into();
+                return;
+            }
+            Some(MirrorConfig {
+                urls: parsed.urls.iter().map(|u| u.as_str().to_owned()).collect(),
+                sha256: self.mirror_sha.text.trim().to_ascii_lowercase(),
+            })
+        } else {
+            None
+        };
         let batch = self
             .batch_label
             .text
@@ -316,10 +364,17 @@ impl State {
             .chars()
             .take(80)
             .collect::<String>();
-        if self.enqueue(parsed.urls, dir, batch, true) {
+        let urls = if mirror.is_some() {
+            parsed.urls.into_iter().take(1).collect()
+        } else {
+            parsed.urls
+        };
+        if self.enqueue(urls, dir, batch, !self.mirror_mode, mirror) {
             self.url = TextEdit::new("");
             self.batch_label = TextEdit::new("");
             self.batch_folder = None;
+            self.mirror_mode = false;
+            self.mirror_sha = TextEdit::new("");
             self.file_drafts.clear();
             self.editing_file = None;
             self.review_files = false;
@@ -342,12 +397,17 @@ impl State {
             self.message = if parsed.duplicates > 0 {
                 "No new download links; duplicate links were skipped.".into()
             } else {
-                "Clipboard has no valid HTTP or HTTPS download links.".into()
+                "Clipboard has no valid HTTP(S) or anonymous FTP(S) file links.".into()
             };
             return false;
         }
         let dir = PathBuf::from(self.destination.text.trim());
-        if parsed.invalid > 0 || parsed.duplicates > 0 || !dir.is_absolute() || !dir.is_dir() {
+        let ftp = parsed
+            .urls
+            .iter()
+            .any(|u| matches!(u.scheme(), "ftp" | "ftps"));
+        if ftp || parsed.invalid > 0 || parsed.duplicates > 0 || !dir.is_absolute() || !dir.is_dir()
+        {
             let links = parsed
                 .urls
                 .iter()
@@ -361,25 +421,35 @@ impl State {
                 format!("{}\n{links}", self.url.text.trim_end())
             };
             self.open_add();
+            self.mirror_mode = false;
             self.url = TextEdit::new(&draft);
             self.message = if parsed.invalid > 0 || parsed.duplicates > 0 {
                 format!(
                     "Review links: {} invalid and {} duplicate lines omitted.",
                     parsed.invalid, parsed.duplicates
                 )
+            } else if ftp {
+                "Review FTP(S) links before enqueueing. Plain FTP is unencrypted.".into()
             } else {
                 "Choose a destination before enqueueing pasted links.".into()
             };
             return true;
         }
-        if self.enqueue(parsed.urls, dir, String::new(), false) {
+        if self.enqueue(parsed.urls, dir, String::new(), false, None) {
             self.query = TextEdit::new("");
         }
         false
     }
 
     /// Commit the entire batch before scheduling any transfer.
-    fn enqueue(&mut self, urls: Vec<url::Url>, dir: PathBuf, batch: String, custom: bool) -> bool {
+    fn enqueue(
+        &mut self,
+        urls: Vec<url::Url>,
+        dir: PathBuf,
+        batch: String,
+        custom: bool,
+        mirror: Option<MirrorConfig>,
+    ) -> bool {
         if self.store.is_none() {
             self.message = "Queue storage unavailable; open BAM normally".into();
             return false;
@@ -488,6 +558,8 @@ impl State {
                     id,
                     batch: batch.clone(),
                     priority: 1,
+                    mirror: mirror.clone(),
+                    connections: None,
                     url: url.into(),
                     destination: dest,
                     status: Status::Queued,
@@ -517,10 +589,35 @@ impl State {
         true
     }
     pub fn set_priority(&mut self, id: &str, p: u8) {
-        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+        if let Some(j) = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id && !matches!(j.status, Status::Completed | Status::Cancelled))
+        {
+            let old = j.priority;
             j.priority = p.min(2);
+            if !self.save() {
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                    j.priority = old;
+                }
+            }
         }
-        self.save();
+    }
+    pub fn set_connections(&mut self, id: &str, value: Option<usize>) {
+        if value.is_some_and(|v| !matches!(v, 1 | 2 | 4)) {
+            return;
+        }
+        if let Some(j) = self.jobs.iter_mut().find(|j| {
+            j.id == id && matches!(j.status, Status::Queued | Status::Paused | Status::Failed)
+        }) {
+            let old = j.connections;
+            j.connections = value;
+            if !self.save() {
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                    j.connections = old;
+                }
+            }
+        }
     }
     pub fn resume_all(&mut self) {
         for j in &mut self.jobs {
@@ -663,9 +760,19 @@ impl State {
                 .filter(|j| self.work.contains_key(&j.id))
                 .filter_map(|j| Self::origin(&j.url))
                 .collect();
+            if self
+                .jobs
+                .iter()
+                .any(|j| j.mirror.is_some() && self.work.contains_key(&j.id))
+            {
+                break;
+            }
             let Some(index) = pending_index(&self.jobs, &busy) else {
                 break;
             };
+            if self.jobs[index].mirror.is_some() && !self.work.is_empty() {
+                break;
+            }
             if self.work.is_empty() {
                 self.meter_at = Instant::now();
                 self.meter_last = self.jobs.iter().map(|j| j.downloaded).sum();
@@ -676,6 +783,7 @@ impl State {
                 return true;
             }
             let req = self.jobs[index].request(self.segments);
+            let mirror = self.jobs[index].mirror.clone();
             let id = self.jobs[index].id.clone();
             self.job_last
                 .insert(id.clone(), self.jobs[index].downloaded);
@@ -687,16 +795,23 @@ impl State {
             let traffic = self.traffic.clone();
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
-                let outcome = engine::download_limited(
-                    req,
-                    cc,
-                    move |p| {
-                        if let Ok(mut slot) = lc.lock() {
-                            *slot = Some(p)
-                        }
-                    },
-                    traffic,
-                );
+                let report = move |p| {
+                    if let Ok(mut slot) = lc.lock() {
+                        *slot = Some(p)
+                    }
+                };
+                let outcome = if let Some(mirror) = mirror {
+                    engine::download_verified(
+                        req,
+                        cc,
+                        report,
+                        traffic,
+                        &mirror.urls,
+                        &mirror.sha256,
+                    )
+                } else {
+                    engine::download_limited(req, cc, report, traffic)
+                };
                 let _ = tx.send(outcome);
             });
             self.work.insert(
@@ -716,7 +831,8 @@ impl State {
     }
     pub fn tick(&mut self) -> bool {
         let bucket = self.hold_remaining().div_ceil(60);
-        let mut changed = bucket != self.hold_bucket;
+        let mut changed =
+            (bucket != self.hold_bucket) | self.collect_workflow() | self.collect_control();
         self.hold_bucket = bucket;
         let mut finished = vec![];
         for j in &mut self.jobs {
@@ -833,6 +949,161 @@ impl State {
             self.pause(&id)
         }
     }
+    pub fn local_control_enabled(&self) -> bool {
+        self.local_control.is_some()
+    }
+    pub fn toggle_local_control(&mut self) {
+        if self.demo || self.store.is_none() {
+            self.message = "Local control is available only in the normal app.".into();
+            return;
+        }
+        if self.local_control.take().is_some() {
+            self.message = "Local control disabled".into();
+        } else {
+            match crate::integration::Control::enable() {
+                Ok(control) => {
+                    self.local_control = Some(control);
+                    self.message = "Local control enabled for this session".into();
+                }
+                Err(e) => self.message = e,
+            }
+        }
+    }
+    fn collect_control(&mut self) -> bool {
+        let Some(pending) = self
+            .local_control
+            .as_ref()
+            .and_then(crate::integration::Control::try_recv)
+        else {
+            return false;
+        };
+        use crate::integration::{Command, Counts, Reply};
+        let reply = match &pending.command {
+            Command::Status => {
+                let mut counts = Counts::default();
+                for j in &self.jobs {
+                    match j.status {
+                        Status::Queued => counts.queued += 1,
+                        Status::Downloading | Status::Pausing | Status::Cancelling => {
+                            counts.active += 1
+                        }
+                        Status::Paused => counts.paused += 1,
+                        Status::Failed => counts.failed += 1,
+                        Status::Cancelled => counts.cancelled += 1,
+                        Status::Completed => counts.completed += 1,
+                    }
+                }
+                pending.reply(Reply::status(counts));
+                return false;
+            }
+            Command::PauseAll => {
+                self.pause_all();
+                Reply::ok("Pause requested")
+            }
+            Command::ResumeAll => {
+                self.resume_all();
+                Reply::ok("Resume requested")
+            }
+            Command::ReviewLink { url } => {
+                if self.show_add || !self.url.text.trim().is_empty() || self.demo {
+                    Reply::error("Finish the current BAM draft first")
+                } else {
+                    self.open_add();
+                    self.mirror_mode = false;
+                    self.url = TextEdit::new(url);
+                    self.message = "Review the browser link before enqueueing.".into();
+                    Reply::ok("Link opened for review")
+                }
+            }
+        };
+        pending.reply(reply);
+        true
+    }
+    pub fn workflow_busy(&self) -> bool {
+        self.workflow.is_some()
+    }
+    pub fn preview_file(&mut self, id: &str) {
+        if self.demo {
+            return;
+        }
+        if let Some(j) = self
+            .jobs
+            .iter()
+            .find(|j| j.id == id && j.status == Status::Completed)
+        {
+            if let Err(e) = crate::workflows::preview(&j.destination) {
+                self.message = e.message().into();
+            }
+        }
+    }
+    pub fn file_workflow(&mut self, id: &str, convert: bool) {
+        if self.demo || self.workflow.is_some() {
+            return;
+        }
+        let Some(job) = self
+            .jobs
+            .iter()
+            .find(|j| j.id == id && j.status == Status::Completed)
+        else {
+            return;
+        };
+        let path = job.destination.clone();
+        let id = id.to_owned();
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = cancel.clone();
+        self.workflow = Some(WorkflowTask {
+            id,
+            receiver,
+            cancel,
+        });
+        self.archive_summary = None;
+        self.message = if convert {
+            "Converting locally to M4A…".into()
+        } else {
+            "Reading ZIP directory…".into()
+        };
+        thread::spawn(move || {
+            let result = if convert {
+                let output = path.with_extension("m4a");
+                WorkflowResult::Conversion(crate::workflows::convert_to_m4a(&path, &output, &token))
+            } else {
+                WorkflowResult::Archive(crate::workflows::inspect_zip(&path))
+            };
+            let _ = sender.send(result);
+        });
+    }
+    pub fn cancel_workflow(&mut self) {
+        if let Some(w) = &self.workflow {
+            w.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+    fn collect_workflow(&mut self) -> bool {
+        let Some(w) = &self.workflow else {
+            return false;
+        };
+        let result = match w.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        let id = w.id.clone();
+        self.workflow = None;
+        match result {
+            Some(WorkflowResult::Archive(Ok(summary))) => {
+                self.archive_summary = Some((id, summary));
+                self.message = "ZIP directory loaded. Contents not extracted.".into();
+            }
+            Some(WorkflowResult::Conversion(Ok(_))) => {
+                self.message = "M4A conversion complete. Original kept.".into()
+            }
+            Some(WorkflowResult::Archive(Err(e)) | WorkflowResult::Conversion(Err(e))) => {
+                self.message = e.message().into()
+            }
+            None => self.message = "Local file workflow stopped.".into(),
+        }
+        true
+    }
     pub fn reveal(&mut self, id: &str) {
         if self.demo {
             return;
@@ -857,6 +1128,8 @@ impl State {
         }
     }
     pub fn stop(&mut self) {
+        self.local_control = None;
+        self.cancel_workflow();
         for w in self.work.values() {
             let _ = w
                 .control
@@ -917,13 +1190,31 @@ fn unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 fn pending_index(jobs: &[Job], busy: &[String]) -> Option<usize> {
-    jobs.iter()
-        .enumerate()
-        .filter(|(_, j)| {
-            j.status == Status::Queued && !busy.contains(&State::origin(&j.url).unwrap_or_default())
-        })
-        .max_by_key(|(i, j)| (j.priority, *i))
-        .map(|(i, _)| i)
+    let eligible = |j: &Job| {
+        j.status == Status::Queued && !busy.contains(&State::origin(&j.url).unwrap_or_default())
+    };
+    #[cfg(feature = "blood-kernel")]
+    {
+        let scores = jobs
+            .iter()
+            .map(|j| {
+                if eligible(j) {
+                    u32::from(j.priority.min(2)) + 1
+                } else {
+                    0
+                }
+            })
+            .collect::<Vec<_>>();
+        crate::ranking::pick(&scores)
+    }
+    #[cfg(not(feature = "blood-kernel"))]
+    {
+        jobs.iter()
+            .enumerate()
+            .filter(|(_, j)| eligible(j))
+            .max_by_key(|(i, j)| (j.priority.min(2), *i))
+            .map(|(i, _)| i)
+    }
 }
 pub const MAX_BATCH: usize = 64;
 pub struct BatchPreview {
@@ -946,7 +1237,14 @@ fn parse_batch(text: &str, jobs: &[Job]) -> BatchPreview {
     let mut seen = jobs
         .iter()
         .filter(|j| !matches!(j.status, Status::Completed | Status::Cancelled))
-        .filter_map(|j| engine::validate_url(&j.url).ok())
+        .flat_map(|j| {
+            std::iter::once(j.url.as_str()).chain(
+                j.mirror
+                    .iter()
+                    .flat_map(|m| m.urls.iter().map(String::as_str)),
+            )
+        })
+        .filter_map(|raw| engine::validate_url(raw).ok())
         .map(|mut u| {
             u.set_fragment(None);
             u.to_string()
@@ -1014,6 +1312,8 @@ fn demo_jobs() -> Vec<Job> {
             "Studio assets".into()
         },
         priority: 1,
+        mirror: None,
+        connections: None,
         url: format!("https://downloads.example.invalid/{name}"),
         destination: PathBuf::from(format!("/Downloads/{name}")),
         status,
@@ -1205,6 +1505,111 @@ https://example.invalid/project/b.zip",
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn native_context_menu_changes_file_priority_and_next_connections() {
+        let dir = std::env::temp_dir().join(format!("bam-context-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.jobs = vec![demo_jobs().remove(1)];
+        s.selected = Some(s.jobs[0].id.clone());
+        s.parallel = 0;
+        let key = format!("download-{}", s.jobs[0].id);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (960., 620.), rune::Env::default());
+        rt.frame(0.);
+        let (x, y) = rt.find(&key).unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.1);
+        assert!(rt.popup_menu().is_some());
+        rt.resolve_popup(Some("priority-high")).unwrap();
+        rt.frame(0.2);
+        assert_eq!(rt.state.jobs[0].priority, 2);
+        let (x, y) = rt.find(&key).unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.3);
+        assert!(rt.popup_menu().is_some());
+        rt.resolve_popup(Some("connections-2")).unwrap();
+        rt.frame(0.4);
+        assert_eq!(rt.state.jobs[0].request(4).segments, 2);
+        let saved: Saved =
+            serde_json::from_slice(&fs::read(dir.join("queue.json")).unwrap()).unwrap();
+        assert_eq!(saved.jobs[0].priority, 2);
+        assert_eq!(saved.jobs[0].connections, Some(2));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn local_control_app_reactor_reviews_link_without_starting_transfer() {
+        let dir = PathBuf::from("/tmp").join(format!("bc-{}", uuid::Uuid::new_v4()));
+        let mut b = fs::DirBuilder::new();
+        b.mode(0o700);
+        b.create(&dir).unwrap();
+        let control_dir = dir.join("control");
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.parallel = 0;
+        s.local_control =
+            Some(crate::integration::Control::enable_at(control_dir.clone()).unwrap());
+        let peer = control_dir.clone();
+        let handle = thread::spawn(move || {
+            crate::integration::call_at(
+                &peer,
+                crate::integration::Command::ReviewLink {
+                    url: "https://example.invalid/browser.zip?token=safe-fixture".into(),
+                },
+            )
+            .unwrap()
+        });
+        let start = Instant::now();
+        while !handle.is_finished() && start.elapsed().as_secs() < 3 {
+            s.tick();
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let reply = handle.join().unwrap();
+        assert!(reply.ok);
+        assert!(s.show_add);
+        assert_eq!(
+            s.url.text,
+            "https://example.invalid/browser.zip?token=safe-fixture"
+        );
+        assert!(s.jobs.is_empty());
+        assert!(s.work.is_empty());
+        s.stop();
+        assert!(!control_dir.join("session.sock").exists());
+        assert!(!control_dir.join("session.token").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn verified_mirror_composer_creates_one_job_and_never_mixes_with_batch() {
+        let dir = std::env::temp_dir().join(format!("bam-mirror-queue-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.destination = TextEdit::new(dir.to_str().unwrap());
+        s.parallel = 0;
+        s.open_add();
+        s.mirror_mode = true;
+        s.url = TextEdit::new(
+            "https://example.invalid/file.zip
+https://mirror.invalid/file.zip",
+        );
+        s.add();
+        assert!(s.jobs.is_empty());
+        s.mirror_sha =
+            TextEdit::new("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+        s.add();
+        assert_eq!(s.jobs.len(), 1);
+        assert_eq!(s.jobs[0].mirror.as_ref().unwrap().urls.len(), 2);
+        assert!(!s.show_add);
+        assert!(!s.mirror_mode);
+        let saved: Saved =
+            serde_json::from_slice(&fs::read(dir.join("queue.json")).unwrap()).unwrap();
+        assert_eq!(saved.jobs[0].mirror.as_ref().unwrap().urls.len(), 2);
+        assert!(!s.paste_links("https://mirror.invalid/file.zip"));
+        assert_eq!(s.jobs.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn native_command_paste_routes_to_queue_or_focused_search() {
         let dir = std::env::temp_dir().join(format!("bam-native-paste-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
@@ -1262,6 +1667,8 @@ https://example.invalid/project/b.zip",
         let mut v = serde_json::to_value(demo_jobs()[0].clone()).unwrap();
         v.as_object_mut().unwrap().remove("batch");
         v.as_object_mut().unwrap().remove("priority");
+        v.as_object_mut().unwrap().remove("mirror");
+        v.as_object_mut().unwrap().remove("connections");
         let j: Job = serde_json::from_value(v).unwrap();
         assert!(j.batch.is_empty());
         assert_eq!(j.priority, 1);

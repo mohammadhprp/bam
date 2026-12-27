@@ -12,3 +12,7 @@
 - Cmd/Ctrl+V queues valid clipboard URLs directly; mixed input or an unavailable destination opens the composer for review.
 - Separate semantic transfer states, aggregate payload bandwidth limits, and optional delayed starts.
 - Related URLs suggest an optional folder; individual filenames and destinations can be edited in batch review.
+- Native right-click actions, dedicated per-download settings, priority and next-start connection picker.
+- Anonymous FTP(S), verified mirror failover, completed-file Quick Look, ZIP metadata and safe local audio conversion.
+- Explicit local control and optional manual browser link review; disabled by default.
+- Validated experimental Blood queue ranking; keep Rust default.

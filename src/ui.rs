@@ -124,8 +124,136 @@ fn small_progress(j: &Job) -> El {
     }
     path
 }
+fn priority_title(p: u8) -> &'static str {
+    match p {
+        0 => "Low",
+        2 => "High",
+        _ => "Normal",
+    }
+}
+fn priority_menu(j: &Job) -> rune::PopupMenu {
+    rune::PopupMenu::new()
+        .item(rune::PopupItem::new("priority-high", "High").checked(j.priority == 2))
+        .item(rune::PopupItem::new("priority-normal", "Normal").checked(j.priority == 1))
+        .item(rune::PopupItem::new("priority-low", "Low").checked(j.priority == 0))
+}
+fn connections_menu(j: &Job) -> rune::PopupMenu {
+    rune::PopupMenu::new()
+        .item(
+            rune::PopupItem::new("connections-default", "Use default")
+                .checked(j.connections.is_none()),
+        )
+        .item(
+            rune::PopupItem::new("connections-1", "1 connection").checked(j.connections == Some(1)),
+        )
+        .item(
+            rune::PopupItem::new("connections-2", "2 connections")
+                .checked(j.connections == Some(2)),
+        )
+        .item(
+            rune::PopupItem::new("connections-4", "4 connections")
+                .checked(j.connections == Some(4)),
+        )
+}
+fn can_change_connections(j: &Job) -> bool {
+    matches!(j.status, Status::Queued | Status::Paused | Status::Failed)
+        && url::Url::parse(&j.url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+fn file_menu(j: &Job) -> rune::PopupMenu {
+    use rune::{PopupItem, PopupMenu};
+    let mut menu = PopupMenu::new();
+    match j.status {
+        Status::Downloading | Status::Queued => {
+            menu = menu.item(PopupItem::new("pause", "Pause transfer"))
+        }
+        Status::Paused => menu = menu.item(PopupItem::new("resume", "Resume transfer")),
+        Status::Failed => menu = menu.item(PopupItem::new("resume", "Retry transfer")),
+        _ => {}
+    }
+    menu = menu
+        .item(PopupItem::new("reveal", "Reveal in Finder"))
+        .item(PopupItem::new("details", "Download settings"));
+    if !matches!(j.status, Status::Completed | Status::Cancelled) {
+        menu = menu
+            .separator()
+            .submenu("Priority", priority_menu(j))
+            .submenu_enabled(
+                "Connections for next start",
+                connections_menu(j),
+                can_change_connections(j),
+            );
+    }
+    if matches!(
+        j.status,
+        Status::Downloading | Status::Queued | Status::Paused | Status::Failed
+    ) {
+        menu = menu
+            .separator()
+            .item(PopupItem::new("cancel", "Cancel transfer"));
+    }
+    menu
+}
+fn file_action(s: &mut State, id: &str, action: &str) {
+    match action {
+        "pause" => s.pause(id),
+        "resume" => s.resume(id),
+        "cancel" => s.cancel(id),
+        "reveal" => s.reveal(id),
+        "details" => {
+            s.selected = Some(id.into());
+            s.details = true;
+            s.tab = 0;
+            s.show_add = false;
+        }
+        "priority-high" => s.set_priority(id, 2),
+        "priority-normal" => s.set_priority(id, 1),
+        "priority-low" => s.set_priority(id, 0),
+        "connections-default" => s.set_connections(id, None),
+        "connections-1" => s.set_connections(id, Some(1)),
+        "connections-2" => s.set_connections(id, Some(2)),
+        "connections-4" => s.set_connections(id, Some(4)),
+        _ => {}
+    }
+}
+fn setting_picker(
+    title: String,
+    key: String,
+    job_id: String,
+    menu: fn(&Job) -> rune::PopupMenu,
+    enabled: bool,
+) -> El {
+    let anchor = key.clone();
+    row()
+        .key(key)
+        .h(32.)
+        .min_h(32.)
+        .px(10.)
+        .items_center()
+        .center()
+        .gap(7.)
+        .radius(6.)
+        .border(1., c(BORDER))
+        .hover_fill(c(0xede5cc))
+        .role("button")
+        .focusable(true)
+        .disabled(!enabled)
+        .child(label(title, 12., 750., INK))
+        .child(label("▾", 12., 700., MUTED))
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            let Some(j) = s.jobs.iter().find(|j| j.id == job_id) else {
+                return;
+            };
+            let id = job_id.clone();
+            tx.popup_menu(menu(j), anchor.clone(), move |s: &mut State, picked, _| {
+                if let Some(action) = picked {
+                    file_action(s, &id, action);
+                }
+            });
+        })
+}
 fn receipt(j: &Job, selected: bool) -> El {
     let id = j.id.clone();
+    let menu_id = id.clone();
     let active = matches!(
         j.status,
         Status::Downloading | Status::Pausing | Status::Cancelling | Status::Paused
@@ -157,6 +285,7 @@ fn receipt(j: &Job, selected: bool) -> El {
         info.child(small_progress(j))
     };
     row()
+        .key(format!("download-{}", j.id))
         .w_full()
         .gap(8.)
         .items_center()
@@ -192,6 +321,17 @@ fn receipt(j: &Job, selected: bool) -> El {
         )
         .role("button")
         .focusable(true)
+        .on_secondary_press(move |s: &mut State, press, tx: &mut rune::Tx| {
+            let Some(j) = s.jobs.iter().find(|j| j.id == menu_id) else {
+                return;
+            };
+            let id = menu_id.clone();
+            tx.popup_menu(file_menu(j), press, move |s: &mut State, picked, _| {
+                if let Some(action) = picked {
+                    file_action(s, &id, action);
+                }
+            });
+        })
         .on_press(move |s: &mut State| {
             s.selected = Some(id.clone());
             s.details = false;
@@ -226,7 +366,18 @@ fn group(title: &str, jobs: Vec<&Job>, s: &State) -> El {
 fn composer(s: &State) -> El {
     let p = s.batch_preview();
     let count = p.urls.len();
-    let valid = count > 0 && p.invalid == 0 && p.duplicates == 0 && !p.overflow;
+    let mirror_valid = if s.mirror_mode {
+        crate::mirrors::MirrorSet::parse(&s.url.text, &s.mirror_sha.text)
+            .ok()
+            .map(|m| m.len())
+    } else {
+        None
+    };
+    let valid = count > 0
+        && p.invalid == 0
+        && p.duplicates == 0
+        && !p.overflow
+        && (!s.mirror_mode || mirror_valid.is_some());
     let note = if p.overflow {
         format!(
             "Maximum {} links / 128 KB per batch",
@@ -272,13 +423,39 @@ fn composer(s: &State) -> El {
         .child(
             row()
                 .items_center()
-                .child(label("Add downloads", 29., 850., INK))
+                .child(label(
+                    if s.mirror_mode {
+                        "Verified mirror set"
+                    } else {
+                        "Add downloads"
+                    },
+                    27.,
+                    850.,
+                    INK,
+                ))
                 .child(space())
+                .child(button(
+                    if s.mirror_mode {
+                        "Separate files"
+                    } else {
+                        "Mirrors"
+                    },
+                    s.mirror_mode,
+                    |s| {
+                        s.mirror_mode = !s.mirror_mode;
+                        s.review_files = false;
+                        s.editing_file = None;
+                    },
+                ))
                 .child(button("Cancel", false, |s| s.show_add = false)),
         )
         .child(bold_rule())
         .child(label("Download links", 14., 750., INK))
-        .child(meta("Paste one HTTP or HTTPS link per line."))
+        .child(meta(if s.mirror_mode {
+            "Two to eight HTTP(S) URLs for the same file."
+        } else {
+            "Paste one HTTP(S) or anonymous FTP(S) file link per line."
+        }))
         .child(
             text_input(&s.url, TextStyle::new(12., 500.).mono())
                 .key("url")
@@ -327,6 +504,22 @@ fn composer(s: &State) -> El {
                 )
                 .child(folder),
         );
+    if s.mirror_mode {
+        area = area.child(label("Trusted SHA-256",14.,750.,INK))
+            .child(input(&s.mirror_sha,"mirror-sha","64 hexadecimal characters",|s| &mut s.mirror_sha))
+            .child(label("Mirrors are tried sequentially. BAM publishes only a matching digest; it never mixes bytes between origins.",12.,550.,MUTED).wrap());
+    }
+    if p.urls.iter().any(|u| u.scheme() == "ftp") {
+        area = area.child(
+            label(
+                "Plain FTP is unencrypted; use only trusted public files.",
+                12.,
+                750.,
+                RED,
+            )
+            .wrap(),
+        );
+    }
     if s.review_files {
         area = col()
             .grow(1.)
@@ -359,7 +552,21 @@ fn composer(s: &State) -> El {
             );
     }
     let mut secondary = row().items_center().gap(8.);
-    if let Some(suggestion) = crate::batch_suggestion::suggest_folder(&p.urls) {
+    if s.mirror_mode {
+        secondary = secondary.child(
+            label(
+                if mirror_valid.is_some() {
+                    "One output · trusted digest ready"
+                } else {
+                    "One output · trusted digest required"
+                },
+                12.,
+                750.,
+                MUTED,
+            )
+            .grow(1.),
+        );
+    } else if let Some(suggestion) = crate::batch_suggestion::suggest_folder(&p.urls) {
         let choice = suggestion.clone();
         let selected = s.batch_folder.as_ref() == Some(&suggestion);
         secondary = secondary
@@ -399,7 +606,7 @@ fn composer(s: &State) -> El {
     } else {
         secondary = secondary.child(space());
     }
-    if count > 0 && !s.review_files {
+    if count > 0 && !s.review_files && !s.mirror_mode {
         secondary = secondary.child(button("Review files →", false, |s| {
             s.review_files = true;
         }));
@@ -556,10 +763,14 @@ fn composer(s: &State) -> El {
     }
     let footer = if valid {
         button(
-            &format!(
-                "Enqueue {count} download{}",
-                if count == 1 { "" } else { "s" }
-            ),
+            &if s.mirror_mode {
+                "Enqueue verified file".into()
+            } else {
+                format!(
+                    "Enqueue {count} download{}",
+                    if count == 1 { "" } else { "s" }
+                )
+            },
             true,
             State::add,
         )
@@ -638,12 +849,141 @@ fn metric(v: String, title: &str) -> El {
         .child(label(v, font, 850., INK).truncate())
         .child(meta(title))
 }
+fn download_settings(s: &State, j: &Job) -> El {
+    let id = j.id.clone();
+    let live = !matches!(j.status, Status::Completed | Status::Cancelled);
+    let mut body = col()
+        .grow(1.)
+        .min_w(0.)
+        .min_h(0.)
+        .padding(18.)
+        .gap(15.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            row()
+                .items_center()
+                .gap(8.)
+                .child(label("Download settings", 27., 850., INK))
+                .child(space())
+                .child(button("Back to transfer", false, |s| s.details = false)),
+        )
+        .child(bold_rule())
+        .child(
+            row()
+                .items_center()
+                .gap(12.)
+                .child(icon(&file_ext(j), 48.))
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(3.)
+                        .child(label(j.name(), 19., 800., INK).truncate())
+                        .child(label(j.status.label(), 13., 750., state_color(j.status))),
+                ),
+        )
+        .child(rule())
+        .child(
+            row()
+                .items_center()
+                .gap(12.)
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(4.)
+                        .child(label("Queue priority", 15., 800., INK))
+                        .child(
+                            label(
+                                "Higher priority goes first when a slot opens.",
+                                12.,
+                                500.,
+                                MUTED,
+                            )
+                            .wrap(),
+                        ),
+                )
+                .child(setting_picker(
+                    priority_title(j.priority).into(),
+                    format!("priority-{}", j.id),
+                    j.id.clone(),
+                    priority_menu,
+                    live,
+                )),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(12.)
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(4.)
+                        .child(label("Connections per file", 15., 800., INK))
+                        .child(
+                            label(
+                                if can_change_connections(j) {
+                                    "Changes apply on the next start; verified ranges only."
+                                } else {
+                                    "Not editable during an active or unsupported transfer."
+                                },
+                                12.,
+                                500.,
+                                MUTED,
+                            )
+                            .wrap(),
+                        ),
+                )
+                .child(setting_picker(
+                    j.connections
+                        .map(|n| format!("{n} connections"))
+                        .unwrap_or_else(|| format!("Default ({})", s.segments)),
+                    format!("connections-{}", j.id),
+                    j.id.clone(),
+                    connections_menu,
+                    can_change_connections(j),
+                )),
+        )
+        .child(rule())
+        .child(label("Destination", 14., 750., INK))
+        .child(label(j.destination.display().to_string(), 13., 550., MUTED).wrap())
+        .child(label("Batch", 14., 750., INK))
+        .child(
+            label(
+                if j.batch.is_empty() {
+                    "No batch label"
+                } else {
+                    &j.batch
+                },
+                13.,
+                550.,
+                MUTED,
+            )
+            .wrap(),
+        )
+        .child(label("Source host", 14., 750., INK))
+        .child(label(j.host(), 13., 550., MUTED).wrap())
+        .child(meta("Source URL query is kept private."));
+    if matches!(
+        j.status,
+        Status::Queued | Status::Paused | Status::Failed | Status::Downloading
+    ) {
+        body = body
+            .child(rule())
+            .child(button("Cancel transfer", false, move |s| s.cancel(&id)));
+    }
+    body
+}
 fn inspector(s: &State, j: &Job) -> El {
+    if s.details {
+        return download_settings(s, j);
+    }
     let pct = percent(j).map(|p| format!("{p}%")).unwrap_or("—".into());
     let id = j.id.clone();
     let id2 = id.clone();
-    let id3 = id.clone();
-    let choice = id.clone();
     let samples = s.job_history.get(&j.id).cloned().unwrap_or_default();
     let avg = if samples.is_empty() {
         0.
@@ -704,11 +1044,7 @@ fn inspector(s: &State, j: &Job) -> El {
         .child(button("Reveal in Finder", false, move |s| s.reveal(&id2)).grow(1.))
         .child(
             button(
-                if s.details {
-                    "Details ▴"
-                } else {
-                    "Details ▾"
-                },
+                if s.details { "Details ▴" } else { "Settings" },
                 false,
                 |s| s.details = !s.details,
             )
@@ -734,7 +1070,19 @@ fn inspector(s: &State, j: &Job) -> El {
                         .min_w(0.)
                         .gap(3.)
                         .child(label(j.name(), 28., 850., INK).truncate())
-                        .child(label(j.host(), 14., 550., MUTED).truncate())
+                        .child(
+                            label(
+                                if let Some(m) = &j.mirror {
+                                    format!("{} verified mirrors · SHA-256 required", m.urls.len())
+                                } else {
+                                    j.host()
+                                },
+                                14.,
+                                550.,
+                                MUTED,
+                            )
+                            .truncate(),
+                        )
                         .child(
                             row()
                                 .items_center()
@@ -751,7 +1099,21 @@ fn inspector(s: &State, j: &Job) -> El {
                                     15.,
                                     800.,
                                     state_color(j.status),
-                                )),
+                                ))
+                                .child(space())
+                                .child(
+                                    if !matches!(j.status, Status::Completed | Status::Cancelled) {
+                                        setting_picker(
+                                            format!("Priority: {}", priority_title(j.priority)),
+                                            format!("quick-priority-{}", j.id),
+                                            j.id.clone(),
+                                            priority_menu,
+                                            true,
+                                        )
+                                    } else {
+                                        el()
+                                    },
+                                ),
                         ),
                 ),
         )
@@ -787,6 +1149,13 @@ fn inspector(s: &State, j: &Job) -> El {
                     label(
                         if j.status == Status::Queued && s.hold_remaining() > 0 {
                             "Waiting for scheduled start."
+                        } else if j.status == Status::Paused && j.mirror.is_some() {
+                            "Verified mirror set restarts on resume."
+                        } else if j.status == Status::Paused
+                            && url::Url::parse(&j.url)
+                                .is_ok_and(|u| matches!(u.scheme(), "ftp" | "ftps"))
+                        {
+                            "FTP(S) restarts from the beginning on resume."
                         } else {
                             state_note(j.status)
                         },
@@ -830,61 +1199,104 @@ fn inspector(s: &State, j: &Job) -> El {
         .child(spark(samples))
         .child(rule())
         .child(actions);
+    if j.status == Status::Completed {
+        let ext = file_ext(j).to_ascii_lowercase();
+        let mut tools = row().gap(8.).items_center();
+        let mut any = false;
+        if crate::workflows::can_preview(&j.destination) {
+            let id = j.id.clone();
+            tools = tools.child(button("Quick Look", false, move |s| s.preview_file(&id)));
+            any = true;
+        }
+        if ext == "zip" {
+            let id = j.id.clone();
+            tools = tools.child(
+                button("Inspect ZIP", false, move |s| s.file_workflow(&id, false))
+                    .disabled(s.workflow_busy()),
+            );
+            any = true;
+        }
+        if crate::workflows::can_convert_audio(&j.destination) {
+            let id = j.id.clone();
+            tools = tools.child(
+                button("Make M4A copy", false, move |s| s.file_workflow(&id, true))
+                    .disabled(s.workflow_busy()),
+            );
+            any = true;
+        }
+        if s.workflow_busy() {
+            tools = tools.child(button("Cancel local task", false, State::cancel_workflow));
+            any = true;
+        }
+        if any {
+            out = out
+                .child(rule())
+                .child(label("Local file tools", 14., 800., INK))
+                .child(tools);
+        }
+        if let Some((id, summary)) = &s.archive_summary {
+            if id == &j.id {
+                let mut content = col()
+                    .gap(6.)
+                    .padding(10.)
+                    .border(1., c(BORDER))
+                    .radius(6.)
+                    .child(label(
+                        format!("ZIP directory · {} entries", summary.count),
+                        15.,
+                        800.,
+                        INK,
+                    ))
+                    .child(
+                        label(
+                            format!(
+                                "{} compressed · {} expanded · {} encrypted · {} unsafe paths",
+                                bytes(summary.compressed),
+                                bytes(summary.uncompressed),
+                                summary.encrypted_count,
+                                summary.unsafe_count
+                            ),
+                            12.,
+                            550.,
+                            MUTED,
+                        )
+                        .wrap(),
+                    )
+                    .child(meta("Metadata only; no extraction or content validation."));
+                for entry in &summary.entries {
+                    content = content.child(
+                        row()
+                            .items_center()
+                            .gap(8.)
+                            .child(
+                                label(
+                                    entry.name.clone(),
+                                    12.,
+                                    600.,
+                                    if entry.unsafe_path { RED } else { INK },
+                                )
+                                .grow(1.)
+                                .truncate(),
+                            )
+                            .child(meta(if entry.directory {
+                                "Folder".into()
+                            } else {
+                                bytes(entry.uncompressed)
+                            })),
+                    );
+                }
+                if summary.count > summary.entries.len() {
+                    content = content.child(meta(format!(
+                        "Showing first {} entries",
+                        summary.entries.len()
+                    )));
+                }
+                out = out.child(content);
+            }
+        }
+    }
     if !j.error.is_empty() {
         out = out.child(label(&j.error, 12., 600., RED).wrap());
-    }
-    if s.details {
-        out = out.child(
-            col()
-                .gap(7.)
-                .padding(10.)
-                .border(1., c(BORDER))
-                .radius(6.)
-                .child(meta(format!("Destination: {}", j.destination.display())))
-                .child(meta(if j.batch.is_empty() {
-                    "No batch label".into()
-                } else {
-                    format!("Batch: {}", j.batch)
-                }))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(8.)
-                        .child(meta("Priority"))
-                        .child(space())
-                        .child(button("Low", j.priority == 0, {
-                            let id = j.id.clone();
-                            move |s| s.set_priority(&id, 0)
-                        }))
-                        .child(button("Normal", j.priority == 1, {
-                            let id = j.id.clone();
-                            move |s| s.set_priority(&id, 1)
-                        }))
-                        .child(button("High", j.priority == 2, {
-                            let id = j.id.clone();
-                            move |s| s.set_priority(&id, 2)
-                        })),
-                )
-                .child(meta("Source URL query is kept private."))
-                .child(
-                    if !matches!(
-                        j.status,
-                        Status::Completed
-                            | Status::Cancelled
-                            | Status::Pausing
-                            | Status::Cancelling
-                    ) {
-                        button("Cancel transfer", false, move |s| s.cancel(&id3))
-                    } else {
-                        el()
-                    },
-                )
-                .child(if j.status == Status::Queued {
-                    button("Pause queued transfer", false, move |s| s.pause(&choice))
-                } else {
-                    el()
-                }),
-        )
     }
     out
 }
@@ -962,6 +1374,12 @@ fn settings(s: &State) -> El {
             .child(button("In 1 hour", false, |s| s.hold_starts(60)))
             .child(button("In 24 hours", false, |s| s.hold_starts(1440))))
         .child(label("Active transfers are unaffected. BAM must stay open; restart never starts transfers automatically.", 12., 500., MUTED).wrap())
+        .child(rule())
+        .child(label("Local control & browser handoff", 15., 800., INK))
+        .child(row().items_center().gap(10.)
+            .child(label(if s.local_control_enabled() { "Enabled for this session" } else { "Off · same Mac account only" }, 13., 650., MUTED).grow(1.).wrap())
+            .child(button(if s.local_control_enabled() { "Disable" } else { "Enable this session" }, false, State::toggle_local_control)))
+        .child(label("No network listener. Browser links open for review; installing the optional extension is manual.", 12., 500., MUTED).wrap())
         .child(button("Save", true, |s| {
             if s.save() {
                 s.message = "Settings saved".into()

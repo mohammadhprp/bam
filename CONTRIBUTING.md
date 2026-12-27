@@ -28,8 +28,7 @@ Use third-party dependencies only when their licenses and maintenance fit the pr
 
 Use synthetic loopback servers for protocol tests and compare every output byte; exercise
 range mismatches, no-range fallback, changed validators, interrupted transfers, shared
-bandwidth limits and no-overwrite behavior. Test persistence and delayed starts with
-temporary directories. For UI changes, render actual native demo/replay screenshots at
+bandwidth limits and no-overwrite behavior. Test persistence, delayed starts, verified mirrors, anonymous FTP, safe local file tools and authenticated local control with temporary directories. Run `node browser/tests/chromium.test.cjs` for the mocked explicit menu handoff; never install the extension or native host automatically. For UI changes, render actual native demo/replay screenshots at
 compact and wide sizes; never include real download history. Benchmarks must disclose
 their workload and compare against a reference implementation; do not claim network
 speedups from synthetic caps as guaranteed Internet performance.

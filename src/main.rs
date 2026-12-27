@@ -1,10 +1,16 @@
 mod batch_suggestion;
 mod engine;
 mod files;
+mod ftp;
+mod integration;
+mod mirrors;
 mod queue;
+#[cfg(any(test, feature = "blood-kernel"))]
+mod ranking;
 mod segment;
 mod traffic;
 mod ui;
+mod workflows;
 use queue::State;
 use rune::{App, AppSpec, Key, KeyEvent, Tx};
 fn key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
@@ -27,6 +33,9 @@ fn key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 fn main() {
+    if let Some(code) = integration::dispatch_cli() {
+        std::process::exit(code);
+    }
     let app = App::new(AppSpec {
         on_key: Some(key),
         min_size: Some((860., 580.)),

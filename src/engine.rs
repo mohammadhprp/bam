@@ -69,12 +69,17 @@ fn check(control: &AtomicU8) -> Result<()> {
 }
 pub fn validate_url(raw: &str) -> std::result::Result<Url, String> {
     let u = Url::parse(raw.trim()).map_err(|_| "Enter a valid HTTP or HTTPS URL".to_string())?;
+    if matches!(u.scheme(), "ftp" | "ftps") {
+        return crate::ftp::validate(raw).map_err(|_| {
+            "Use anonymous FTP(S) file URLs without credentials, query or fragments".into()
+        });
+    }
     if !matches!(u.scheme(), "http" | "https")
         || u.host_str().is_none()
         || !u.username().is_empty()
         || u.password().is_some()
     {
-        return Err("Use HTTP(S) without embedded credentials".into());
+        return Err("Use HTTP(S) or anonymous FTP(S), without embedded credentials".into());
     }
     Ok(u)
 }
@@ -306,6 +311,34 @@ fn transfer<F: Fn(Progress) + Send + Sync>(
     dir: &Path,
     traffic: &crate::traffic::Traffic,
 ) -> Result<PathBuf> {
+    if Url::parse(&req.url).is_ok_and(|u| matches!(u.scheme(), "ftp" | "ftps")) {
+        let output = dir.join("complete");
+        let len = crate::ftp::transfer(
+            &req.url,
+            opened(&output, false)?,
+            control,
+            |n| traffic.acquire(n, control),
+            |downloaded, speed| {
+                progress(Progress {
+                    downloaded,
+                    total: None,
+                    speed,
+                })
+            },
+        )
+        .map_err(|e| match e {
+            crate::ftp::Error::Invalid => Failure::Rejected,
+            crate::ftp::Error::Disk => Failure::Disk,
+            crate::ftp::Error::Network => Failure::Network,
+            crate::ftp::Error::Stopped => Failure::Stopped,
+        })?;
+        progress(Progress {
+            downloaded: len,
+            total: Some(len),
+            speed: 0.,
+        });
+        return finalize(req, &output, control);
+    }
     let c = client()?;
     let probe = get(&c, &req.url, Some((0, 0, "")), control)?;
     let rep = if probe.status() == StatusCode::PARTIAL_CONTENT {
@@ -502,7 +535,7 @@ pub fn download_limited<F: Fn(Progress) + Send + Sync>(
     traffic: Arc<crate::traffic::Traffic>,
 ) -> Outcome {
     if validate_url(&req.url).is_err() {
-        return Outcome::Failed("Invalid HTTP(S) URL".into());
+        return Outcome::Failed("Invalid download URL".into());
     }
     let dir = match scratch(&req) {
         Ok(x) => x,
@@ -530,6 +563,45 @@ pub fn download_limited<F: Fn(Progress) + Send + Sync>(
             }
             .into(),
         ),
+    }
+}
+pub fn download_verified<F: Fn(Progress) + Send + Sync>(
+    req: Request,
+    control: Arc<AtomicU8>,
+    progress: F,
+    traffic: Arc<crate::traffic::Traffic>,
+    urls: &[String],
+    sha256: &str,
+) -> Outcome {
+    use crate::mirrors::{MirrorError, MirrorSet};
+    let set = match MirrorSet::parse(&urls.join("\n"), sha256) {
+        Ok(set) => set,
+        Err(e) => return Outcome::Failed(e.message().into()),
+    };
+    let result = crate::mirrors::fetch_verified(
+        &set,
+        &req.destination,
+        &control,
+        |url, destination| {
+            let attempt = Request {
+                url: url.as_str().into(),
+                destination: destination.to_owned(),
+                id: uuid::Uuid::new_v4().to_string(),
+                segments: req.segments,
+            };
+            match download_limited(attempt, control.clone(), &progress, traffic.clone()) {
+                Outcome::Completed(_) => Ok(()),
+                Outcome::Paused | Outcome::Cancelled => Err(MirrorError::Stopped),
+                Outcome::Failed(_) => Err(MirrorError::Transfer),
+            }
+        },
+        |_, _| progress(Progress::default()),
+    );
+    match result {
+        Ok(path) => Outcome::Completed(path),
+        Err(_) if control.load(Ordering::Relaxed) == CANCEL => Outcome::Cancelled,
+        Err(_) if control.load(Ordering::Relaxed) == PAUSE => Outcome::Paused,
+        Err(e) => Outcome::Failed(e.message().into()),
     }
 }
 pub fn discard(req: &Request) {

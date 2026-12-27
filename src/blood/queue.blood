@@ -1,0 +1,17 @@
+namespace bam
+
+// Values are safe eligibility scores produced by Rust: 0 = unavailable,
+// 1..3 = queue priority. A later index is older (FIFO ties). Return one-based.
+@export("bam_pick_queue")
+pub fn pick_queue(scores: [u32]) -> u64 {
+    let best = 0u32
+    let chosen = 0u64
+    for i in 0u64..scores.len {
+        let score = scores[i]
+        if score != 0u32 && score >= best {
+            best = score
+            chosen = i + 1u64
+        }
+    }
+    chosen
+}
