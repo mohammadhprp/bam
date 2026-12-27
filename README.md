@@ -57,7 +57,3 @@ On Apple Silicon, 4,194,311-byte synthetic file, byte-for-byte verified:
 - 300 × 100,000 synthetic queue priorities: Rust 65.8 ms; validated Blood 94.9 ms. The default remains allocation-free Rust, and the Blood path is experimental.
 
 A stalled connection may take up to the blocking client's 120-second read timeout to acknowledge a pause; no fixed total transfer deadline is applied.
-
-## Scope
-
-Native macOS, English, two comic themes. Still not implemented: general BitTorrent swarm/magnets, network remote access, remote partial-archive extraction/preview, arbitrary codec conversion, additional languages and cross-platform distribution. FTPS interoperability, the shutdown OS action and downloaded-file quarantine have not been end-to-end verified; macOS file quarantine is enabled and shutdown always requires explicit confirmation. No public binary release yet.
