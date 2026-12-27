@@ -87,6 +87,10 @@ struct Work {
 pub struct State {
     pub logo: rune::Pixels,
     pub show_add: bool,
+    pub details: bool,
+    pub demo: bool,
+    pub job_history: HashMap<String, Vec<f64>>,
+    job_last: HashMap<String, u64>,
     pub history: Vec<f64>,
     pub rate: f64,
     pub session_bytes: u64,
@@ -154,8 +158,28 @@ impl State {
             .expect("BAM icon");
         let meter_last = jobs.iter().map(|j| j.downloaded).sum();
         let show_add = jobs.is_empty();
+        let selected = jobs.first().map(|j| j.id.clone());
+        let job_history = if demo {
+            let mut h = HashMap::new();
+            if let Some(id) = selected.as_ref() {
+                h.insert(
+                    id.clone(),
+                    vec![
+                        12.2e6, 13.4e6, 12.9e6, 16e6, 15.1e6, 16.8e6, 13.8e6, 16.1e6, 16.7e6,
+                        15.2e6, 17.5e6, 18.4e6, 17e6, 18e6, 19.1e6, 17.9e6, 18.4e6,
+                    ],
+                );
+            }
+            h
+        } else {
+            HashMap::new()
+        };
         Self {
             show_add,
+            details: false,
+            demo,
+            job_history,
+            job_last: HashMap::new(),
             logo: rune::Pixels::from_rgba(icon.width, icon.height, icon.rgba),
             history: if demo {
                 vec![
@@ -178,7 +202,7 @@ impl State {
             jobs,
             message: String::new(),
             tab: 0,
-            selected: None,
+            selected,
             segments,
             parallel,
             work: HashMap::new(),
@@ -330,6 +354,8 @@ impl State {
             }
             let req = self.jobs[index].request(self.segments);
             let id = self.jobs[index].id.clone();
+            self.job_last
+                .insert(id.clone(), self.jobs[index].downloaded);
             let control = Arc::new(AtomicU8::new(RUN));
             let latest = Arc::new(Mutex::new(None));
             let lc = latest.clone();
@@ -417,6 +443,21 @@ impl State {
         if (!self.work.is_empty() || !finished.is_empty())
             && self.meter_at.elapsed().as_secs_f64() >= 1.
         {
+            let elapsed = self.meter_at.elapsed().as_secs_f64();
+            for j in &self.jobs {
+                if self.work.contains_key(&j.id) || finished.contains(&j.id) {
+                    let prev = self
+                        .job_last
+                        .insert(j.id.clone(), j.downloaded)
+                        .unwrap_or(j.downloaded);
+                    let rate = j.downloaded.saturating_sub(prev) as f64 / elapsed;
+                    let points = self.job_history.entry(j.id.clone()).or_default();
+                    points.push(rate);
+                    if points.len() > 30 {
+                        points.remove(0);
+                    }
+                }
+            }
             let current = self.jobs.iter().map(|j| j.downloaded).sum::<u64>();
             self.session_bytes = self
                 .session_bytes
@@ -444,7 +485,44 @@ impl State {
             }
             changed = true;
         }
+        for id in finished {
+            self.job_last.remove(&id);
+        }
         changed | self.schedule()
+    }
+    pub fn pause_all(&mut self) {
+        let ids: Vec<_> = self
+            .jobs
+            .iter()
+            .filter(|j| matches!(j.status, Status::Downloading | Status::Queued))
+            .map(|j| j.id.clone())
+            .collect();
+        for id in ids {
+            self.pause(&id)
+        }
+    }
+    pub fn reveal(&mut self, id: &str) {
+        if self.demo {
+            return;
+        }
+        let Some(j) = self.jobs.iter().find(|j| j.id == id) else {
+            return;
+        };
+        let result = if j.status == Status::Completed && j.destination.is_file() {
+            std::process::Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(&j.destination)
+                .spawn()
+        } else if let Some(parent) = j.destination.parent() {
+            std::process::Command::new("/usr/bin/open")
+                .arg(parent)
+                .spawn()
+        } else {
+            return;
+        };
+        if result.is_err() {
+            self.message = "Finder could not reveal the destination".into();
+        }
     }
     pub fn stop(&mut self) {
         for w in self.work.values() {
@@ -499,31 +577,32 @@ impl State {
 fn demo_jobs() -> Vec<Job> {
     [
         (
-            "Linux-tools.tar.gz",
+            "DaVinci_Resolve.dmg",
             Status::Downloading,
-            340_000_000,
-            1_000_000_000,
-            9_400_000.,
+            1_280_000_000,
+            2_000_000_000,
+            18_400_000.,
         ),
         (
-            "Design-assets.zip",
+            "sample-archive.zip",
             Status::Paused,
-            125_000_000,
-            430_000_000,
+            623_000_000,
+            2_000_000_000,
             0.,
         ),
+        ("linux-build.iso", Status::Queued, 0, 1_400_000_000, 0.),
         (
-            "Reference-manual.pdf",
+            "reference-kit.zip",
             Status::Completed,
-            21_500_000,
-            21_500_000,
+            2_400_000_000,
+            2_400_000_000,
             0.,
         ),
     ]
     .into_iter()
     .map(|(name, status, downloaded, total, speed)| Job {
         id: uuid::Uuid::new_v4().to_string(),
-        url: format!("https://example.invalid/{name}"),
+        url: format!("https://downloads.example.invalid/{name}"),
         destination: PathBuf::from(format!("/Downloads/{name}")),
         status,
         downloaded,
@@ -536,7 +615,11 @@ fn demo_jobs() -> Vec<Job> {
 pub fn bytes(n: u64) -> String {
     for (unit, size) in [("GB", 1_000_000_000), ("MB", 1_000_000), ("KB", 1000)] {
         if n >= size {
-            return format!("{:.1} {unit}", n as f64 / size as f64);
+            return if unit == "GB" {
+                format!("{:.2} {unit}", n as f64 / size as f64)
+            } else {
+                format!("{:.1} {unit}", n as f64 / size as f64)
+            };
         }
     }
     format!("{n} B")
@@ -545,6 +628,41 @@ pub fn bytes(n: u64) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn speed_history_is_per_transfer_bounded_and_never_fabricated() {
+        let mut s = State::new();
+        s.jobs = demo_jobs();
+        s.job_history.clear();
+        let a = s.jobs[0].id.clone();
+        let b = s.jobs[1].id.clone();
+        let mut senders = vec![];
+        for id in [&a, &b] {
+            let (tx, rx) = mpsc::channel();
+            senders.push(tx);
+            s.work.insert(
+                id.clone(),
+                Work {
+                    control: Arc::new(AtomicU8::new(RUN)),
+                    latest: Arc::new(Mutex::new(None)),
+                    result: rx,
+                },
+            );
+            let job = s.jobs.iter().find(|j| &j.id == id).unwrap();
+            s.job_last.insert(id.clone(), job.downloaded);
+        }
+        for _ in 0..35 {
+            s.jobs[0].downloaded += 1_000;
+            s.jobs[1].downloaded += 2_000;
+            s.meter_at = Instant::now() - std::time::Duration::from_secs(2);
+            s.tick();
+        }
+        assert_eq!(s.job_history[&a].len(), 30);
+        assert_eq!(s.job_history[&b].len(), 30);
+        assert!(s.job_history[&a].iter().all(|v| *v > 450. && *v <= 500.));
+        assert!(s.job_history[&b].iter().all(|v| *v > 900. && *v <= 1000.));
+        assert!(!s.job_history.contains_key(&s.jobs[2].id));
+        drop(senders);
+    }
     #[test]
     fn queue_is_private_and_failed_save_does_not_start_worker() {
         let dir = std::env::temp_dir().join(format!("bam-queue-test-{}", uuid::Uuid::new_v4()));
@@ -560,7 +678,12 @@ mod tests {
             0o600
         );
         let saved: Saved = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
-        assert_eq!(saved.jobs.len(), 3);
+        assert_eq!(saved.jobs.len(), 4);
+        for j in &mut s.jobs {
+            if j.status == Status::Queued {
+                j.status = Status::Paused;
+            }
+        }
         s.jobs[0].status = Status::Queued;
         s.store = Some(dir.join("missing/queue.json"));
         assert!(s.schedule());

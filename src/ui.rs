@@ -2,12 +2,12 @@ use crate::queue::{Job, State, Status, bytes};
 use rune::{
     Color, Cx, El, ScrollSpec, Shape, TextStyle, canvas_with, col, el, row, text, text_input,
 };
-const INK: u32 = 0x151411;
-const PAPER: u32 = 0xf5edda;
-const YELLOW: u32 = 0xffd32c;
-const PANEL: u32 = 0x201e19;
-const LINE: u32 = 0x3c382e;
-const MUTED: u32 = 0xa8a294;
+const PAPER: u32 = 0xf7f1dc;
+const INK: u32 = 0x171511;
+const YELLOW: u32 = 0xffd900;
+const MUTED: u32 = 0x5c584e;
+const BORDER: u32 = 0x99917e;
+const RED: u32 = 0xc43631;
 fn c(n: u32) -> Color {
     Color::srgb(n)
 }
@@ -17,27 +17,35 @@ fn label(s: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
         .color(c(color))
 }
 fn meta(s: impl Into<String>) -> El {
-    label(s, 12., 400., MUTED).truncate()
-}
-fn button(s: &str, primary: bool, f: impl Fn(&mut State) + 'static) -> El {
-    row()
-        .h(32.)
-        .px(13.)
-        .items_center()
-        .radius(5.)
-        .fill(c(if primary { YELLOW } else { PANEL }))
-        .border(1., c(if primary { YELLOW } else { LINE }))
-        .hover_fill(c(if primary { 0xffe574 } else { 0x353127 }))
-        .child(label(s, 12., 650., if primary { INK } else { PAPER }))
-        .role("button")
-        .focusable(true)
-        .on_press(f)
+    label(s, 12., 500., MUTED).truncate()
 }
 fn space() -> El {
     el().grow(1.)
 }
 fn rule() -> El {
-    el().h(1.).w_full().fill(c(LINE))
+    el().h(1.).w_full().fill(c(INK))
+}
+fn bold_rule() -> El {
+    el().h(2.).w_full().fill(c(INK))
+}
+fn button(s: &str, primary: bool, f: impl Fn(&mut State) + 'static) -> El {
+    row()
+        .h(35.)
+        .px(12.)
+        .gap(8.)
+        .items_center()
+        .center()
+        .radius(8.)
+        .fill(c(if primary { YELLOW } else { PAPER }))
+        .border(
+            if primary { 1.8 } else { 1. },
+            c(if primary { INK } else { BORDER }),
+        )
+        .hover_fill(c(if primary { 0xffe65a } else { 0xede5cc }))
+        .role("button")
+        .focusable(true)
+        .child(label(s, 13., 750., INK))
+        .on_press(f)
 }
 fn input(
     value: &rune::TextEdit,
@@ -45,502 +53,659 @@ fn input(
     placeholder: &str,
     edit: impl Fn(&mut State) -> &mut rune::TextEdit + 'static,
 ) -> El {
-    text_input(value, TextStyle::new(14., 400.))
+    text_input(value, TextStyle::new(13., 500.))
         .key(key.to_owned())
-        .placeholder(placeholder, c(0x878171))
+        .placeholder(placeholder, c(MUTED))
         .on_edit(edit)
-        .h(44.)
+        .h(37.)
         .w_full()
-        .px(13.)
+        .px(11.)
         .radius(5.)
-        .fill(c(0x161511))
-        .border(1., c(LINE))
-        .color(c(PAPER))
+        .fill(c(0xfffaea))
+        .border(1., c(INK))
+        .color(c(INK))
         .single_line()
         .align_y(rune::Align::Center)
 }
-fn chart(s: &State) -> El {
-    let highest = s.history.iter().copied().fold(0., f64::max).max(1.);
-    let samples = s.history.clone();
-    let trace = canvas_with(move |sz, _| {
-        let edge = 5.;
-        let w = sz[0].max(2. * edge);
-        let h = sz[1].max(2. * edge);
-        let y = |v: f64| h - edge - (v / highest) as f32 * (h - 2. * edge);
-        let mut shape = Shape::new();
-        for v in [0., highest * 0.5, highest] {
-            shape = shape.stroke(vec![[edge, y(v)], [w - edge, y(v)]], 0.6, c(0x383833));
-        }
-        let x = |i: usize| edge + i as f32 * (w - 2. * edge) / (samples.len() - 1).max(1) as f32;
-        let points = samples
-            .iter()
-            .enumerate()
-            .map(|(i, v)| [x(i), y(*v)])
-            .collect::<Vec<_>>();
-        if points.len() > 1 {
-            shape = shape.stroke(points.clone(), 2.7, c(YELLOW));
-        }
-        if let Some(p) = points.last() {
-            shape = shape.fill(
-                (0..16)
-                    .map(|i| {
-                        let a = i as f32 * std::f32::consts::TAU / 16.;
-                        [p[0] + 3.5 * a.cos(), p[1] + 3.5 * a.sin()]
-                    })
-                    .collect::<Vec<_>>(),
-                c(YELLOW),
+fn icon(ext: &str, size: f32) -> El {
+    let ext = ext.to_uppercase();
+    let icon_label = format!("{ext} file");
+    canvas_with(move |sz, _| {
+        let w = sz[0];
+        let h = sz[1];
+        let x = w * 0.17;
+        let right = w * 0.83;
+        let fold = w * 0.59;
+        let t = h * 0.08;
+        let bottom = h * 0.88;
+        let yfold = h * 0.29;
+        let mut s = Shape::new()
+            .stroke(
+                vec![
+                    [x, t],
+                    [fold, t],
+                    [right, yfold],
+                    [right, bottom],
+                    [x, bottom],
+                    [x, t],
+                ],
+                2.3,
+                c(INK),
             )
+            .stroke(vec![[fold, t], [fold, yfold], [right, yfold]], 1.9, c(INK));
+        if matches!(ext.as_str(), "ZIP" | "GZ" | "TAR" | "7Z") {
+            for i in 0..5 {
+                let y = h * 0.25 + i as f32 * h * 0.083;
+                let a = if i % 2 == 0 { w * 0.43 } else { w * 0.49 };
+                s = s.stroke(vec![[a, y], [a + w * 0.09, y]], 2.2, c(INK));
+            }
+        } else if ext == "ISO" {
+            let p = (0..28)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 27.;
+                    [w * 0.5 + w * 0.18 * a.cos(), h * 0.59 + w * 0.18 * a.sin()]
+                })
+                .collect::<Vec<_>>();
+            s = s.stroke(p, 1.8, c(INK));
+        } else {
+            let y = h * 0.62;
+            let a = w * 0.30;
+            let b = w * 0.70;
+            s = s
+                .stroke(
+                    vec![[a, y], [b, y], [b, h * 0.76], [a, h * 0.76], [a, y]],
+                    1.8,
+                    c(INK),
+                )
+                .stroke(vec![[a, y + h * 0.06], [b, y + h * 0.06]], 1.3, c(INK));
+        }
+        s
+    })
+    .size(size, size)
+    .label(icon_label)
+}
+fn file_ext(j: &Job) -> String {
+    j.destination
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("file")
+        .to_uppercase()
+}
+fn percent(j: &Job) -> Option<u64> {
+    if j.status == Status::Completed {
+        return Some(100);
+    }
+    j.total
+        .filter(|t| *t > 0)
+        .map(|t| ((j.downloaded as u128 * 100 / t as u128).min(100)) as u64)
+}
+fn small_progress(j: &Job) -> El {
+    let p = percent(j).unwrap_or(0) as f32 / 100.;
+    let mut path = row()
+        .h(10.)
+        .w_full()
+        .radius(5.)
+        .fill(c(PAPER))
+        .border(1.3, c(INK));
+    if p > 0. {
+        path = path.child(el().grow(p).h_full().radius(5.).fill(c(INK)));
+    }
+    if p < 1. {
+        path = path.child(el().grow(1. - p));
+    }
+    path
+}
+fn receipt(j: &Job, selected: bool) -> El {
+    let id = j.id.clone();
+    let active = matches!(
+        j.status,
+        Status::Downloading | Status::Pausing | Status::Paused
+    );
+    let status = match j.status {
+        Status::Downloading => format!("{}/s", bytes(j.speed as u64)),
+        _ => j.status.label().to_string(),
+    };
+    let info = col()
+        .grow(1.)
+        .min_w(0.)
+        .gap(3.)
+        .child(label(j.name(), 13., 800., INK).truncate())
+        .child(meta(if active {
+            format!(
+                "{} / {}",
+                bytes(j.downloaded),
+                j.total.map(bytes).unwrap_or_else(|| "Unknown".into())
+            )
+        } else {
+            status.clone()
+        }));
+    let info = if j.status == Status::Completed {
+        info
+    } else {
+        info.child(small_progress(j))
+    };
+    row()
+        .w_full()
+        .gap(8.)
+        .items_center()
+        .padding(8.)
+        .radius(7.)
+        .fill(c(if selected { 0xffe77a } else { PAPER }))
+        .hover_fill(c(0xf2e5b9))
+        .child(icon(&file_ext(j), 42.))
+        .child(info)
+        .child(
+            col()
+                .w(64.)
+                .gap(3.)
+                .child(label(
+                    percent(j).map(|v| format!("{v}%")).unwrap_or("—".into()),
+                    18.,
+                    800.,
+                    INK,
+                ))
+                .child(
+                    label(
+                        if j.status == Status::Completed {
+                            bytes(j.downloaded)
+                        } else {
+                            status
+                        },
+                        10.,
+                        550.,
+                        MUTED,
+                    )
+                    .truncate(),
+                ),
+        )
+        .role("button")
+        .focusable(true)
+        .on_press(move |s: &mut State| {
+            s.selected = Some(id.clone());
+            s.details = false;
+            s.tab = 0;
+        })
+}
+fn group(title: &str, jobs: Vec<&Job>, s: &State) -> El {
+    let mut g = col().w_full().gap(7.).child(
+        row()
+            .items_center()
+            .gap(9.)
+            .child(label(format!("{title} ({})", jobs.len()), 19., 850., INK))
+            .child(el().grow(1.).h(2.).fill(c(INK))),
+    );
+    if jobs.is_empty() {
+        g = g.child(meta("Nothing here"))
+    } else {
+        for j in jobs {
+            g = g.child(receipt(j, s.selected.as_ref() == Some(&j.id)))
+        }
+    }
+    g
+}
+fn blocks(j: &Job) -> El {
+    let fill = percent(j);
+    let n = 17;
+    let count = fill.map(|p| p as f32 * n as f32 / 100.);
+    let mut r = row().gap(4.).w_full().h(23.);
+    for i in 0..n {
+        let f = count.map(|p| (p - i as f32).clamp(0., 1.)).unwrap_or(0.);
+        let mut b = row().grow(1.).h_full().border(1.6, c(INK));
+        if f > 0. {
+            b = b.child(
+                el().grow(f)
+                    .h_full()
+                    .fill(c(if f >= 1. { INK } else { YELLOW })),
+            );
+        }
+        if f < 1. {
+            b = b.child(el().grow(1. - f));
+        }
+        r = r.child(b);
+    }
+    r.label("Downloaded-byte proportion, not network segments")
+}
+fn spark(points: Vec<f64>) -> El {
+    let peak = points.iter().copied().fold(0., f64::max).max(1.);
+    canvas_with(move |sz, _| {
+        let w = sz[0].max(4.);
+        let h = sz[1].max(6.);
+        let mut shape =
+            Shape::new().stroke(vec![[2., 2.], [2., h - 2.], [w - 2., h - 2.]], 1., c(INK));
+        if points.len() > 1 {
+            let xy = points
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    [
+                        2. + i as f32 * (w - 4.) / (points.len() - 1) as f32,
+                        h - 2. - (*v / peak) as f32 * (h - 9.),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let mut area = vec![[2., h - 2.]];
+            area.extend(xy.iter().copied());
+            area.push([w - 2., h - 2.]);
+            shape = shape.fill(area, c(YELLOW)).stroke(xy, 2.4, c(INK));
         }
         shape
     })
-    .h(83.)
     .w_full()
-    .label("Actual recent aggregate throughput samples");
+    .h(49.)
+    .label("Actual transfer speed history")
+}
+fn metric(v: String, title: &str) -> El {
+    let font = if v.chars().count() > 15 { 16. } else { 21. };
     col()
-        .w_full()
-        .gap(8.)
-        .child(
-            row()
-                .items_center()
-                .child(label("TRANSFER RATE", 11., 650., MUTED))
-                .child(space())
-                .child(meta(if s.history.is_empty() {
-                    "Awaiting data".into()
-                } else {
-                    format!("Peak {}/s", bytes(highest as u64))
-                })),
-        )
-        .child(trace)
-        .child(
-            row()
-                .child(meta("Recent samples"))
-                .child(space())
-                .child(meta("Now")),
-        )
+        .grow(1.)
+        .min_w(0.)
+        .gap(2.)
+        .child(label(v, font, 850., INK).truncate())
+        .child(meta(title))
 }
-fn meter(s: &State) -> El {
-    let speed = bytes(s.rate as u64);
-    let (number, unit) = speed.split_once(' ').unwrap_or((&speed, "B"));
-    row()
-        .w_full()
-        .gap(26.)
-        .items_center()
-        .padding(22.)
-        .radius(8.)
-        .fill(c(0x232322))
-        .border(1., c(0x3c3b34))
-        .child(
-            col()
-                .w(280.)
-                .gap(5.)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(8.)
-                        .child(el().size(7., 7.).radius(4.).fill(c(YELLOW)))
-                        .child(label("LIVE THROUGHPUT", 11., 700., YELLOW)),
-                )
-                .child(
-                    row()
-                        .items_end()
-                        .gap(8.)
-                        .child(
-                            text(number.to_owned())
-                                .font(TextStyle::new(58., 750.).mono().tracking(-2.))
-                                .color(c(PAPER)),
-                        )
-                        .child(label(format!("{unit}/s"), 17., 650., MUTED)),
-                )
-                .child(meta(format!(
-                    "{} added this session",
-                    bytes(s.session_bytes)
-                ))),
-        )
-        .child(el().w(1.).h(112.).fill(c(0x3c3b34)))
-        .child(col().grow(1.).min_w(0.).child(chart(s)))
-}
-fn progress(j: &Job) -> El {
-    let ratio = j
-        .total
-        .filter(|t| *t > 0)
-        .map(|t| j.downloaded as f32 / t as f32)
-        .unwrap_or(0.)
-        .clamp(0., 1.);
-    let color = if j.status == Status::Completed {
-        0x9acb91
-    } else if j.status == Status::Failed {
-        0xef705d
-    } else {
-        YELLOW
-    };
-    let mut b = row().w_full().h(6.).radius(2.).fill(c(0x3b372d));
-    if ratio > 0. {
-        b = b.child(el().grow(ratio).h_full().radius(2.).fill(c(color)));
-    }
-    if ratio < 1. {
-        b = b.child(el().grow(1. - ratio));
-    }
-    b
-}
-fn job_row(j: &Job, selected: bool) -> El {
-    let color = match j.status {
-        Status::Completed => 0x9acb91,
-        Status::Downloading => YELLOW,
-        Status::Failed => 0xef705d,
-        _ => MUTED,
-    };
+fn inspector(s: &State, j: &Job) -> El {
+    let pct = percent(j).map(|p| format!("{p}%")).unwrap_or("—".into());
     let id = j.id.clone();
     let id2 = id.clone();
     let id3 = id.clone();
-    let mut actions = row().w(138.).items_center().gap(5.);
-    match j.status {
-        Status::Queued | Status::Downloading => {
-            actions = actions
-                .child(button("Pause", false, move |s| s.pause(&id)))
-                .child(button("Cancel", false, move |s| s.cancel(&id2)));
-        }
-        Status::Paused | Status::Failed => {
-            actions = actions
-                .child(button(
-                    if j.status == Status::Failed {
-                        "Retry"
-                    } else {
-                        "Resume"
-                    },
-                    true,
-                    move |s| s.resume(&id),
-                ))
-                .child(button("Cancel", false, move |s| s.cancel(&id2)));
-        }
-        Status::Completed => {
-            actions = actions.child(label("✓ Saved", 12., 600., 0x9acb91));
-        }
-        _ => {
-            actions = actions.child(meta(j.status.label()));
-        }
-    }
+    let choice = id.clone();
+    let samples = s.job_history.get(&j.id).cloned().unwrap_or_default();
+    let avg = if samples.is_empty() {
+        0.
+    } else {
+        samples.iter().sum::<f64>() / samples.len() as f64
+    };
+    let rate = samples.last().copied().unwrap_or(j.speed);
+    let speed = if j.status == Status::Downloading {
+        format!("{}/s", bytes(rate as u64))
+    } else {
+        "—".into()
+    };
+    let eta = if rate > 0. && j.status == Status::Downloading {
+        j.total
+            .map(|t| {
+                format!(
+                    "{} sec",
+                    (t.saturating_sub(j.downloaded) as f64 / rate).ceil() as u64
+                )
+            })
+            .unwrap_or("—".into())
+    } else {
+        "—".into()
+    };
     let size = format!(
         "{} / {}",
         bytes(j.downloaded),
         j.total.map(bytes).unwrap_or_else(|| "Unknown".into())
     );
-    let eta = if j.speed > 0. {
-        j.total
-            .map(|t| {
-                format!(
-                    "{}s left",
-                    (t.saturating_sub(j.downloaded) as f64 / j.speed).ceil() as u64
-                )
-            })
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let mut info = col()
-        .grow(0.46)
-        .min_w(0.)
-        .gap(5.)
-        .child(label(j.name(), 14., 650., PAPER).truncate())
-        .child(meta(j.host()));
-    let progress_column = col()
-        .grow(0.54)
-        .min_w(0.)
-        .gap(6.)
-        .child(progress(j))
-        .child(meta(size));
-    if !j.error.is_empty() {
-        info = info.child(label(&j.error, 11., 500., 0xef705d).wrap());
-    }
-    row()
-        .w_full()
-        .items_center()
-        .gap(14.)
-        .padding(13.)
-        .fill(c(if selected { 0x2c2719 } else { INK }))
-        .hover_fill(c(0x26221a))
-        .child(el().w(3.).h(54.).radius(2.).fill(c(color)))
-        .child(
-            col()
-                .w(42.)
-                .gap(3.)
-                .center()
-                .child(label(
-                    if j.status == Status::Completed {
-                        "✓"
+    let mut actions = row().w_full().items_center().gap(10.);
+    match j.status {
+        Status::Downloading | Status::Queued => {
+            actions = actions.child(button("Ⅱ  Pause", true, move |s| s.pause(&id)).grow(1.))
+        }
+        Status::Paused | Status::Failed => {
+            actions = actions.child(
+                button(
+                    if j.status == Status::Failed {
+                        "↻  Retry"
                     } else {
-                        "↓"
+                        "▶  Resume"
                     },
-                    25.,
-                    700.,
-                    color,
-                ))
-                .child(meta(
-                    j.destination
-                        .extension()
-                        .and_then(|x| x.to_str())
-                        .unwrap_or("FILE")
-                        .to_uppercase(),
-                )),
-        )
-        .child(info)
-        .child(progress_column)
+                    true,
+                    move |s| s.resume(&id),
+                )
+                .grow(1.),
+            )
+        }
+        _ => actions = actions.child(label(j.status.label(), 14., 750., INK).grow(1.)),
+    }
+    actions = actions
+        .child(button("Reveal in Finder", false, move |s| s.reveal(&id2)).grow(1.))
         .child(
-            col()
-                .w(112.)
-                .gap(4.)
-                .child(label(j.status.label(), 13., 700., color))
-                .child(meta(if j.speed > 0. {
-                    format!("{}/s", bytes(j.speed as u64))
+            button(
+                if s.details {
+                    "Details ▴"
                 } else {
-                    eta.clone()
-                }))
-                .child(meta(eta)),
+                    "Details ▾"
+                },
+                false,
+                |s| s.details = !s.details,
+            )
+            .grow(1.),
+        );
+    let mut out = col()
+        .grow(1.)
+        .min_w(0.)
+        .min_h(0.)
+        .padding(18.)
+        .gap(11.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            row()
+                .items_center()
+                .gap(12.)
+                .child(icon(&file_ext(j), 64.))
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(3.)
+                        .child(label(j.name(), 28., 850., INK).truncate())
+                        .child(label(j.host(), 14., 550., MUTED).truncate()),
+                ),
         )
-        .child(actions)
-        .on_press(move |s: &mut State| s.selected = Some(id3.clone()))
+        .child(bold_rule())
+        .child(
+            row()
+                .items_end()
+                .gap(14.)
+                .child(
+                    text(pct)
+                        .font(
+                            TextStyle::new(83., 850.)
+                                .features("'tnum' 1")
+                                .tracking(-0.3),
+                        )
+                        .color(c(INK)),
+                )
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .padding(7.)
+                        .child(label(size.clone(), 16., 650., MUTED).truncate()),
+                ),
+        )
+        .child(label("Downloaded bytes", 15., 800., INK))
+        .child(blocks(j))
+        .child(rule())
+        .child(
+            row()
+                .items_center()
+                .gap(10.)
+                .child(metric(speed, "Download speed"))
+                .child(el().w(1.).h(43.).fill(c(INK)))
+                .child(metric(eta, "remaining"))
+                .child(el().w(1.).h(43.).fill(c(INK)))
+                .child(metric(size, "downloaded / total")),
+        )
+        .child(rule())
+        .child(
+            row()
+                .items_center()
+                .gap(6.)
+                .child(label("Speed history", 15., 800., INK))
+                .child(meta(if samples.is_empty() {
+                    "No samples yet".into()
+                } else {
+                    format!("({} sec)", samples.len())
+                }))
+                .child(space())
+                .child(meta(if samples.is_empty() {
+                    "—".into()
+                } else {
+                    format!("avg {}/s", bytes(avg as u64))
+                })),
+        )
+        .child(spark(samples))
+        .child(rule())
+        .child(actions);
+    if !j.error.is_empty() {
+        out = out.child(label(&j.error, 12., 600., RED).wrap());
+    }
+    if s.details {
+        out = out.child(
+            col()
+                .gap(7.)
+                .padding(10.)
+                .border(1., c(BORDER))
+                .radius(6.)
+                .child(meta(format!("Destination: {}", j.destination.display())))
+                .child(meta(format!("Status: {}", j.status.label())))
+                .child(meta("Source URL query is kept private."))
+                .child(
+                    if !matches!(
+                        j.status,
+                        Status::Completed | Status::Cancelled | Status::Pausing
+                    ) {
+                        button("Cancel transfer", false, move |s| s.cancel(&id3))
+                    } else {
+                        el()
+                    },
+                )
+                .child(if j.status == Status::Queued {
+                    button("Pause queued transfer", false, move |s| s.pause(&choice))
+                } else {
+                    el()
+                }),
+        )
+    }
+    out
+}
+fn settings(s: &State) -> El {
+    col()
+        .grow(1.)
+        .min_w(0.)
+        .padding(18.)
+        .gap(15.)
+        .child(label("Settings", 28., 850., INK))
+        .child(bold_rule())
+        .child(label("Default destination", 14., 750., INK))
+        .child(input(
+            &s.destination,
+            "destination",
+            "Absolute folder path",
+            |s| &mut s.destination,
+        ))
+        .child(rule())
+        .child(
+            row()
+                .items_center()
+                .gap(9.)
+                .child(label("Concurrent downloads", 14., 650., INK))
+                .child(space())
+                .child(button("1", s.parallel == 1, |s| {
+                    s.parallel = 1;
+                    s.save();
+                }))
+                .child(button("2", s.parallel == 2, |s| {
+                    s.parallel = 2;
+                    s.save();
+                })),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(9.)
+                .child(label("Connections per file", 14., 650., INK))
+                .child(space())
+                .child(button("1", s.segments == 1, |s| {
+                    s.segments = 1;
+                    s.save();
+                }))
+                .child(button("2", s.segments == 2, |s| {
+                    s.segments = 2;
+                    s.save();
+                }))
+                .child(button("4", s.segments == 4, |s| {
+                    s.segments = 4;
+                    s.save();
+                })),
+        )
+        .child(meta("Verified ranges only. One active file per origin."))
+        .child(button("Save", true, |s| {
+            if s.save() {
+                s.message = "Settings saved".into()
+            }
+        }))
+}
+fn halftone() -> El {
+    canvas_with(|sz, _| {
+        let w = sz[0];
+        let h = sz[1];
+        let mut shape = Shape::new().fill(
+            vec![[w * 0.28, 0.], [w, 0.], [w - 14., h], [w * 0.14, h]],
+            c(YELLOW),
+        );
+        for i in 0..38 {
+            for k in 0..3 {
+                let x = 10. + i as f32 * (w - 32.) / 38.;
+                let y = 3. + k as f32 * (h - 6.) / 2.;
+                let r = 0.7 + 2.0 * (i as f32 / 38.).min(1.);
+                shape = shape.fill(
+                    (0..9)
+                        .map(|j| {
+                            let a = j as f32 * std::f32::consts::TAU / 9.;
+                            [x + r * a.cos(), y + r * a.sin()]
+                        })
+                        .collect::<Vec<_>>(),
+                    c(INK),
+                );
+            }
+        }
+        shape
+    })
+    .grow(1.)
+    .h(20.)
 }
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
-    let active = s
+    let active: Vec<_> = s
         .jobs
         .iter()
         .filter(|j| {
             matches!(
                 j.status,
-                Status::Downloading | Status::Queued | Status::Pausing
+                Status::Downloading | Status::Paused | Status::Pausing | Status::Failed
             )
         })
-        .count();
-    let running = s
+        .collect();
+    let waiting: Vec<_> = s
         .jobs
         .iter()
-        .filter(|j| matches!(j.status, Status::Downloading | Status::Pausing))
-        .count();
-    let done = s
+        .filter(|j| j.status == Status::Queued)
+        .collect();
+    let recent: Vec<_> = s
         .jobs
         .iter()
-        .filter(|j| j.status == Status::Completed)
-        .count();
-    let mut top = row()
+        .filter(|j| matches!(j.status, Status::Completed | Status::Cancelled))
+        .collect();
+    let top = row()
+        .h(49.)
         .w_full()
-        .h(51.)
-        .px(18.)
-        .gap(12.)
+        .px(13.)
         .items_center()
-        .fill(c(0x0d0c09))
+        .gap(9.)
         .child(el().w(70.))
+        .child(el().w(1.).h(25.).fill(c(INK)))
         .child(el().size(31., 31.).pixels(&s.logo))
-        .child(label("BAM!", 21., 850., PAPER))
-        .child(el().w(1.).h(24.).fill(c(LINE)));
-    for (i, name, num) in [
-        (0, "All", s.jobs.len()),
-        (1, "In flight", active),
-        (2, "Completed", done),
-        (3, "Settings", 0),
-    ] {
-        let active = s.tab == i;
-        top = top.child(
-            row()
-                .items_center()
-                .gap(6.)
-                .h(31.)
-                .px(9.)
-                .radius(5.)
-                .fill(c(if active { 0x373020 } else { 0x0d0c09 }))
-                .hover_fill(c(PANEL))
-                .child(label(
-                    name,
-                    12.,
-                    if active { 700. } else { 500. },
-                    if active { YELLOW } else { PAPER },
-                ))
-                .child(label(
-                    if i == 3 {
-                        String::new()
-                    } else {
-                        num.to_string()
-                    },
-                    10.,
-                    600.,
-                    MUTED,
-                ))
-                .on_press(move |s: &mut State| s.tab = i),
-        );
-    }
-    top = top.child(space()).child(button(
-        if s.show_add { "− New" } else { "+ New" },
-        true,
-        |s| {
-            s.tab = 0;
-            s.show_add = !s.show_add;
-        },
-    ));
-    let mut main = col()
-        .grow(1.)
-        .min_w(0.)
+        .child(label("BAM", 23., 900., INK))
+        .child(space())
+        .child(button(
+            if s.show_add {
+                "− Add  ⌘N"
+            } else {
+                "+ Add  ⌘N"
+            },
+            true,
+            |s| {
+                s.tab = 0;
+                s.show_add = !s.show_add;
+            },
+        ))
+        .child(button("Ⅱ", false, State::pause_all).label("Pause all transfers"))
+        .child(button("⚙", false, |s| {
+            s.tab = if s.tab == 3 { 0 } else { 3 };
+        }));
+    let left = col()
+        .w(305.)
         .min_h(0.)
-        .padding(23.)
+        .padding(12.)
         .gap(15.)
-        .fill(c(INK));
-    if s.tab == 3 {
-        main = main
-            .child(label("Preferences", 30., 750., PAPER))
-            .child(meta("Your files. Your machine."))
-            .child(rule())
-            .child(
-                col()
-                    .padding(18.)
-                    .gap(14.)
-                    .radius(8.)
-                    .fill(c(PANEL))
-                    .child(label("Default folder", 15., 650., PAPER))
-                    .child(input(
-                        &s.destination,
-                        "destination",
-                        "Absolute folder path",
-                        |s| &mut s.destination,
-                    ))
-                    .child(
-                        row()
-                            .gap(8.)
-                            .items_center()
-                            .child(meta("Concurrent downloads"))
-                            .child(space())
-                            .child(button("1", s.parallel == 1, |s| {
-                                s.parallel = 1;
-                                s.save();
-                            }))
-                            .child(button("2", s.parallel == 2, |s| {
-                                s.parallel = 2;
-                                s.save();
-                            })),
-                    )
-                    .child(rule())
-                    .child(
-                        row()
-                            .gap(8.)
-                            .items_center()
-                            .child(meta("Connections per file"))
-                            .child(space())
-                            .child(button("1", s.segments == 1, |s| {
-                                s.segments = 1;
-                                s.save();
-                            }))
-                            .child(button("2", s.segments == 2, |s| {
-                                s.segments = 2;
-                                s.save();
-                            }))
-                            .child(button("4", s.segments == 4, |s| {
-                                s.segments = 4;
-                                s.save();
-                            })),
-                    )
-                    .child(meta(
-                        "One active file per origin. Ranges require a stable strong validator.",
-                    ))
-                    .child(button("Save settings", true, |s| {
-                        if s.save() {
-                            s.message = "Settings saved".into()
-                        }
-                    })),
-            );
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(group("Active", active.clone(), s))
+        .child(group("Waiting", waiting.clone(), s))
+        .child(group("Recent", recent, s));
+    let selected = s
+        .selected
+        .as_ref()
+        .and_then(|id| s.jobs.iter().find(|j| &j.id == id))
+        .or_else(|| s.jobs.first());
+    let right = if s.tab == 3 {
+        settings(s)
+    } else if let Some(j) = selected {
+        inspector(s, j)
     } else {
-        main = main.child(
-            row()
-                .items_center()
-                .child(
-                    col()
-                        .gap(3.)
-                        .child(label(
-                            match s.tab {
-                                1 => "In flight",
-                                2 => "Completed",
-                                _ => "Downloads",
-                            },
-                            30.,
-                            750.,
-                            PAPER,
-                        ))
-                        .child(meta(format!("{active} in flight   /   {done} complete"))),
-                )
-                .child(space())
-                .child(label(
-                    format!("{} / {} slots", running, s.parallel),
-                    11.,
-                    700.,
-                    YELLOW,
-                )),
-        );
-        main = main.child(meter(s));
-        if s.show_add {
-            main = main
-                .child(
-                    row()
-                        .gap(10.)
-                        .items_center()
-                        .child(
-                            input(&s.url, "url", "Paste a download URL…", |s| &mut s.url).grow(1.),
-                        )
-                        .child(button("Download", true, State::add)),
-                )
-                .child(
-                    row()
-                        .items_center()
-                        .child(meta(format!("Save to {}", s.destination.text)))
-                        .child(space())
-                        .child(meta("ENTER to add")),
-                );
-        }
-        let jobs: Vec<_> = s
-            .jobs
-            .iter()
-            .filter(|j| match s.tab {
-                1 => matches!(
-                    j.status,
-                    Status::Downloading
-                        | Status::Queued
-                        | Status::Pausing
-                        | Status::Paused
-                        | Status::Failed
-                ),
-                2 => j.status == Status::Completed,
-                _ => true,
-            })
-            .collect();
-        main = main
+        col()
+            .grow(1.)
+            .center()
+            .gap(10.)
+            .padding(24.)
+            .child(el().size(105., 105.).pixels(&s.logo))
+            .child(label("Ready when you are.", 27., 850., INK))
+            .child(label(
+                "Add a link to start your first download.",
+                14.,
+                500.,
+                MUTED,
+            ))
+            .child(button("+ Add download", true, |s| s.show_add = true))
+    };
+    let mut root = col()
+        .w_full()
+        .h_full()
+        .fill(c(PAPER))
+        .child(top)
+        .child(rule());
+    if s.show_add {
+        root = root
             .child(
                 row()
+                    .gap(8.)
                     .items_center()
-                    .child(label("TRANSFER QUEUE", 11., 700., MUTED))
-                    .child(space())
-                    .child(label(format!("{:02} FILES", jobs.len()), 11., 700., YELLOW)),
+                    .px(13.)
+                    .py(8.)
+                    .child(
+                        input(&s.url, "url", "Paste HTTP(S) download URL…", |s| {
+                            &mut s.url
+                        })
+                        .grow(1.),
+                    )
+                    .child(button("Download", true, State::add)),
             )
-            .child(rule());
-        let mut list = col().grow(1.).min_h(0.).gap(0.).scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-        if jobs.is_empty() {
-            list = list.child(
-                col()
-                    .w_full()
-                    .grow(1.)
-                    .center()
-                    .gap(9.)
-                    .child(label("BAM.", 42., 800., YELLOW))
-                    .child(label("Your queue is clear.", 18., 650., PAPER))
-                    .child(meta("Drop a link into the field above to get started.")),
-            );
-        } else {
-            for (i, j) in jobs.iter().enumerate() {
-                if i > 0 {
-                    list = list.child(rule())
-                }
-                list = list.child(job_row(j, s.selected.as_ref() == Some(&j.id)));
-            }
-        }
-        main = main.child(list);
+            .child(rule())
     }
+    root = root.child(
+        row()
+            .grow(1.)
+            .min_h(0.)
+            .child(left)
+            .child(el().w(1.).h_full().fill(c(INK)))
+            .child(right),
+    );
     if !s.message.is_empty() {
-        main = main.child(label(&s.message, 13., 500., YELLOW).wrap());
+        root = root.child(label(&s.message, 12., 650., RED).wrap().padding(6.));
     }
-    col().w_full().h_full().child(top).child(rule()).child(main)
+    root.child(rule()).child(
+        row()
+            .h(36.)
+            .px(13.)
+            .items_center()
+            .gap(17.)
+            .child(label(
+                format!("{} active  ·  {} queued", active.len(), waiting.len()),
+                13.,
+                800.,
+                INK,
+            ))
+            .child(halftone())
+            .child(meta(if s.demo {
+                "Preview data"
+            } else {
+                "Local downloads"
+            })),
+    )
 }

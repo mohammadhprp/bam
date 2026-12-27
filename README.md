@@ -4,7 +4,7 @@ A fast, native macOS download manager built with Rust and Rune.
 
 ![BAM native preview](assets/preview.png)
 
-Manage HTTP(S) transfers in one quiet workspace: queue, pause, resume, retry, destination and transfer speed. BAM uses up to four verified byte ranges for a file, otherwise it streams the original response sequentially. No browser extension, no cloud account, no automatic execution of downloaded files.
+Manage HTTP(S) transfers in a compact comic-instrument workspace: grouped receipts, selected-file byte progress, real per-transfer speed history, queue, pause, resume, retry and destination. BAM uses up to four verified byte ranges for a file, otherwise it streams the original response sequentially. No browser extension, no cloud account, no automatic execution of downloaded files.
 
 ## Build
 

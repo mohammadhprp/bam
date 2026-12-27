@@ -27,8 +27,8 @@ fn key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
 fn main() {
     let app = App::new(AppSpec {
         on_key: Some(key),
-        min_size: Some((840., 620.)),
-        ..AppSpec::new("BAM", (1080., 720.), State::new, ui::view)
+        min_size: Some((860., 580.)),
+        ..AppSpec::new("BAM", (960., 620.), State::new, ui::view)
     })
     .on_close(|s, _| s.stop());
     let ticker = app.handle();
