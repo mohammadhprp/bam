@@ -1,0 +1,5 @@
+Package {
+    name: "bam"
+    src: "src/blood"
+    ffi: Ffi { symbols: ["bam_*"] }
+}

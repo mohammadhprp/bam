@@ -1,0 +1,589 @@
+use crate::engine::{self, CANCEL, Outcome, PAUSE, Progress, RUN, Request};
+use rune::TextEdit;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Instant,
+};
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub enum Status {
+    Queued,
+    Downloading,
+    Pausing,
+    Paused,
+    Cancelled,
+    Completed,
+    Failed,
+}
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Downloading => "Downloading",
+            Self::Pausing => "Stopping",
+            Self::Paused => "Paused",
+            Self::Cancelled => "Cancelled",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub url: String,
+    pub destination: PathBuf,
+    pub status: Status,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub error: String,
+    #[serde(skip)]
+    pub speed: f64,
+}
+impl Job {
+    pub fn name(&self) -> &str {
+        self.destination
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download")
+    }
+    pub fn host(&self) -> String {
+        url::Url::parse(&self.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+    fn request(&self, segments: usize) -> Request {
+        Request {
+            url: self.url.clone(),
+            destination: self.destination.clone(),
+            id: self.id.clone(),
+            segments,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    jobs: Vec<Job>,
+    destination: PathBuf,
+    segments: usize,
+    parallel: usize,
+}
+struct Work {
+    control: Arc<AtomicU8>,
+    latest: Arc<Mutex<Option<Progress>>>,
+    result: mpsc::Receiver<Outcome>,
+}
+pub struct State {
+    pub logo: rune::Pixels,
+    pub show_add: bool,
+    pub history: Vec<f64>,
+    pub rate: f64,
+    pub session_bytes: u64,
+    meter_at: Instant,
+    meter_last: u64,
+    pub url: TextEdit,
+    pub destination: TextEdit,
+    pub jobs: Vec<Job>,
+    pub message: String,
+    pub tab: usize,
+    pub selected: Option<String>,
+    pub segments: usize,
+    pub parallel: usize,
+    work: HashMap<String, Work>,
+    store: Option<PathBuf>,
+    last_save: Instant,
+}
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+fn store_path() -> Option<PathBuf> {
+    let dir = home().join("Library/Application Support/BAM");
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true).mode(0o700);
+    b.create(&dir).ok()?;
+    if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+        return None;
+    }
+    Some(dir.join("queue.json"))
+}
+impl State {
+    pub fn new() -> Self {
+        let synthetic = cfg!(test) || std::env::args().any(|a| a.starts_with("--"));
+        let store = if synthetic { None } else { store_path() };
+        let saved = store
+            .as_ref()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<Saved>(&b).ok());
+        let default = home().join("Downloads");
+        let (mut jobs, destination, segments, parallel) = saved
+            .map(|s| {
+                (
+                    s.jobs,
+                    s.destination,
+                    s.segments.clamp(1, 4),
+                    s.parallel.clamp(1, 2),
+                )
+            })
+            .unwrap_or((vec![], default, 4, 2));
+        for j in &mut jobs {
+            if matches!(
+                j.status,
+                Status::Downloading | Status::Pausing | Status::Queued
+            ) {
+                j.status = Status::Paused;
+            }
+        }
+        if std::env::args().any(|a| a == "--demo") {
+            jobs = demo_jobs();
+        }
+        let demo = std::env::args().any(|a| a == "--demo");
+        let icon = rune::TrayIcon::from_png_resized(include_bytes!("../assets/icon.png"), 160)
+            .expect("BAM icon");
+        let meter_last = jobs.iter().map(|j| j.downloaded).sum();
+        let show_add = jobs.is_empty();
+        Self {
+            show_add,
+            logo: rune::Pixels::from_rgba(icon.width, icon.height, icon.rgba),
+            history: if demo {
+                vec![
+                    2.3e6, 3.4e6, 3.1e6, 5.6e6, 7.2e6, 6.9e6, 7.4e6, 8.2e6, 5.4e6, 9.0e6, 8.3e6,
+                    9.4e6,
+                ]
+            } else {
+                vec![]
+            },
+            rate: if demo { 9_400_000. } else { 0. },
+            session_bytes: if demo { 340_000_000 } else { 0 },
+            meter_at: Instant::now(),
+            meter_last,
+            url: TextEdit::new(""),
+            destination: TextEdit::new(if demo {
+                "/Downloads"
+            } else {
+                destination.to_str().unwrap_or("/Downloads")
+            }),
+            jobs,
+            message: String::new(),
+            tab: 0,
+            selected: None,
+            segments,
+            parallel,
+            work: HashMap::new(),
+            store,
+            last_save: Instant::now(),
+        }
+    }
+    pub fn add(&mut self) {
+        if self.store.is_none() {
+            self.message = "Queue storage unavailable; open BAM normally".into();
+            return;
+        }
+        let u = match engine::validate_url(&self.url.text) {
+            Ok(u) => u,
+            Err(e) => {
+                self.message = e;
+                return;
+            }
+        };
+        let dir = PathBuf::from(self.destination.text.trim());
+        if !dir.is_absolute() || !dir.is_dir() {
+            self.message = "Choose an existing absolute destination folder".into();
+            return;
+        }
+        let mut dest = engine::unique_path(&dir, &engine::safe_name(&u));
+        if self
+            .jobs
+            .iter()
+            .any(|j| j.destination == dest && !matches!(j.status, Status::Cancelled))
+        {
+            dest = dir.join(format!(
+                "{}-{}",
+                uuid::Uuid::new_v4(),
+                engine::safe_name(&u)
+            ))
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.jobs.insert(
+            0,
+            Job {
+                id: id.clone(),
+                url: u.into(),
+                destination: dest,
+                status: Status::Queued,
+                downloaded: 0,
+                total: None,
+                error: String::new(),
+                speed: 0.,
+            },
+        );
+        self.selected = Some(id);
+        self.url = TextEdit::new("");
+        self.show_add = false;
+        self.message.clear();
+        self.tab = 0;
+        if self.save() {
+            self.schedule();
+        } else if let Some(j) = self.jobs.first_mut() {
+            j.status = Status::Paused;
+        }
+    }
+    pub fn pause(&mut self, id: &str) {
+        if let Some(w) = self.work.get(id) {
+            w.control.store(PAUSE, Ordering::Relaxed);
+            if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                j.status = Status::Pausing;
+            }
+        } else if let Some(j) = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id && j.status == Status::Queued)
+        {
+            j.status = Status::Paused;
+        }
+        self.save();
+    }
+    pub fn resume(&mut self, id: &str) {
+        if let Some(j) = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id && matches!(j.status, Status::Paused | Status::Failed))
+        {
+            if j.destination.exists() {
+                j.status = Status::Failed;
+                j.error = "Destination already exists; existing file kept".into();
+                self.save();
+                return;
+            }
+            j.status = Status::Queued;
+            j.error.clear();
+        }
+        if self.save() {
+            self.schedule();
+        } else if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+            j.status = Status::Paused;
+        }
+    }
+    pub fn cancel(&mut self, id: &str) {
+        if let Some(w) = self.work.get(id) {
+            w.control.store(CANCEL, Ordering::Relaxed);
+            if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                j.status = Status::Pausing;
+            }
+        } else if let Some(j) = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id && !matches!(j.status, Status::Completed | Status::Cancelled))
+        {
+            engine::discard(&j.request(self.segments));
+            j.status = Status::Cancelled;
+            j.downloaded = 0;
+        }
+        self.save();
+    }
+    fn origin(raw: &str) -> Option<String> {
+        url::Url::parse(raw)
+            .ok()
+            .map(|u| u.origin().ascii_serialization())
+    }
+    fn schedule(&mut self) -> bool {
+        if self.store.is_none() {
+            return false;
+        }
+        let mut changed = false;
+        loop {
+            if self.work.len() >= self.parallel {
+                break;
+            }
+            let busy: Vec<_> = self
+                .jobs
+                .iter()
+                .filter(|j| self.work.contains_key(&j.id))
+                .filter_map(|j| Self::origin(&j.url))
+                .collect();
+            let Some(index) = self.jobs.iter().rposition(|j| {
+                j.status == Status::Queued
+                    && !busy.contains(&Self::origin(&j.url).unwrap_or_default())
+            }) else {
+                break;
+            };
+            if self.work.is_empty() {
+                self.meter_at = Instant::now();
+                self.meter_last = self.jobs.iter().map(|j| j.downloaded).sum();
+            }
+            self.jobs[index].status = Status::Downloading;
+            if !self.save() {
+                self.jobs[index].status = Status::Paused;
+                return true;
+            }
+            let req = self.jobs[index].request(self.segments);
+            let id = self.jobs[index].id.clone();
+            let control = Arc::new(AtomicU8::new(RUN));
+            let latest = Arc::new(Mutex::new(None));
+            let lc = latest.clone();
+            let cc = control.clone();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let outcome = engine::download(req, cc, move |p| {
+                    if let Ok(mut slot) = lc.lock() {
+                        *slot = Some(p)
+                    }
+                });
+                let _ = tx.send(outcome);
+            });
+            self.work.insert(
+                id,
+                Work {
+                    control,
+                    latest,
+                    result: rx,
+                },
+            );
+            changed = true;
+        }
+        if changed {
+            self.save();
+        }
+        changed
+    }
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+        let mut finished = vec![];
+        for j in &mut self.jobs {
+            let Some(w) = self.work.get(&j.id) else {
+                continue;
+            };
+            if let Ok(mut p) = w.latest.lock() {
+                if let Some(p) = p.take() {
+                    j.downloaded = p.downloaded;
+                    j.total = p.total;
+                    j.speed = p.speed;
+                    changed = true;
+                }
+            }
+            match w.result.try_recv() {
+                Ok(out) => {
+                    j.speed = 0.;
+                    match out {
+                        Outcome::Completed(path) => {
+                            j.destination = path;
+                            j.status = Status::Completed;
+                            if let Some(total) = j.total {
+                                j.downloaded = total
+                            }
+                        }
+                        Outcome::Paused => j.status = Status::Paused,
+                        Outcome::Cancelled => {
+                            j.status = Status::Cancelled;
+                            j.downloaded = 0
+                        }
+                        Outcome::Failed(err) => {
+                            j.status = Status::Failed;
+                            j.error = err
+                        }
+                    }
+                    finished.push(j.id.clone());
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    j.status = Status::Failed;
+                    j.error = "Transfer worker stopped".into();
+                    finished.push(j.id.clone());
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        for id in &finished {
+            self.work.remove(id);
+        }
+        if !finished.is_empty() {
+            self.save();
+        } else if changed && self.last_save.elapsed().as_secs() >= 2 {
+            self.save();
+        }
+        if (!self.work.is_empty() || !finished.is_empty())
+            && self.meter_at.elapsed().as_secs_f64() >= 1.
+        {
+            let current = self.jobs.iter().map(|j| j.downloaded).sum::<u64>();
+            self.session_bytes = self
+                .session_bytes
+                .saturating_add(current.saturating_sub(self.meter_last));
+            self.rate = current.saturating_sub(self.meter_last) as f64
+                / self.meter_at.elapsed().as_secs_f64();
+            self.meter_at = Instant::now();
+            self.meter_last = current;
+            self.history.push(self.rate);
+            if self.history.len() > 30 {
+                self.history.remove(0);
+            }
+            changed = true;
+        }
+        if self.work.is_empty() && !finished.is_empty() {
+            let current = self.jobs.iter().map(|j| j.downloaded).sum::<u64>();
+            self.session_bytes = self
+                .session_bytes
+                .saturating_add(current.saturating_sub(self.meter_last));
+            self.meter_last = current;
+            self.rate = 0.;
+            self.history.push(0.);
+            if self.history.len() > 30 {
+                self.history.remove(0);
+            }
+            changed = true;
+        }
+        changed | self.schedule()
+    }
+    pub fn stop(&mut self) {
+        for w in self.work.values() {
+            w.control.store(PAUSE, Ordering::Relaxed)
+        }
+        for j in &mut self.jobs {
+            if matches!(
+                j.status,
+                Status::Downloading | Status::Pausing | Status::Queued
+            ) {
+                j.status = Status::Paused;
+            }
+        }
+        self.save();
+    }
+    pub fn save(&mut self) -> bool {
+        self.last_save = Instant::now();
+        if let Some(path) = &self.store {
+            let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+            let saved = Saved {
+                jobs: self.jobs.clone(),
+                destination: PathBuf::from(self.destination.text.trim()),
+                segments: self.segments,
+                parallel: self.parallel,
+            };
+            if let Ok(data) = serde_json::to_vec(&saved) {
+                let result = (|| -> std::io::Result<()> {
+                    let mut f = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&tmp)?;
+                    f.write_all(&data)?;
+                    f.sync_all()?;
+                    fs::rename(&tmp, path)?;
+                    if let Some(parent) = path.parent() {
+                        fs::File::open(parent)?.sync_all()?;
+                    }
+                    Ok(())
+                })();
+                if result.is_err() {
+                    let _ = fs::remove_file(tmp);
+                    self.message = "Could not save queue; changes are not durable".into();
+                    return false;
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+fn demo_jobs() -> Vec<Job> {
+    [
+        (
+            "Linux-tools.tar.gz",
+            Status::Downloading,
+            340_000_000,
+            1_000_000_000,
+            9_400_000.,
+        ),
+        (
+            "Design-assets.zip",
+            Status::Paused,
+            125_000_000,
+            430_000_000,
+            0.,
+        ),
+        (
+            "Reference-manual.pdf",
+            Status::Completed,
+            21_500_000,
+            21_500_000,
+            0.,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, status, downloaded, total, speed)| Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        url: format!("https://example.invalid/{name}"),
+        destination: PathBuf::from(format!("/Downloads/{name}")),
+        status,
+        downloaded,
+        total: Some(total),
+        error: String::new(),
+        speed,
+    })
+    .collect()
+}
+pub fn bytes(n: u64) -> String {
+    for (unit, size) in [("GB", 1_000_000_000), ("MB", 1_000_000), ("KB", 1000)] {
+        if n >= size {
+            return format!("{:.1} {unit}", n as f64 / size as f64);
+        }
+    }
+    format!("{n} B")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn queue_is_private_and_failed_save_does_not_start_worker() {
+        let dir = std::env::temp_dir().join(format!("bam-queue-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        s.destination = TextEdit::new(dir.to_str().unwrap());
+        s.jobs = demo_jobs();
+        assert!(s.save());
+        let f = dir.join("queue.json");
+        assert_eq!(
+            fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let saved: Saved = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+        assert_eq!(saved.jobs.len(), 3);
+        s.jobs[0].status = Status::Queued;
+        s.store = Some(dir.join("missing/queue.json"));
+        assert!(s.schedule());
+        assert_eq!(s.jobs[0].status, Status::Paused);
+        assert!(s.work.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn completed_destination_is_never_overwritten_on_resume() {
+        let dir = std::env::temp_dir().join(format!("bam-queue-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let mut s = State::new();
+        s.store = Some(dir.join("queue.json"));
+        let mut j = demo_jobs().remove(0);
+        j.destination = dir.join("file.bin");
+        j.status = Status::Paused;
+        fs::write(&j.destination, b"already exists").unwrap();
+        let id = j.id.clone();
+        s.jobs.push(j);
+        s.resume(&id);
+        assert_eq!(s.jobs[0].status, Status::Failed);
+        assert!(s.work.is_empty());
+        assert_eq!(fs::read(dir.join("file.bin")).unwrap(), b"already exists");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

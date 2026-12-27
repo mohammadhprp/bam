@@ -1,0 +1,10 @@
+namespace bam
+
+// Scalar unsigned arithmetic only; the host validates the returned extent.
+@export("bam_segment_width")
+pub fn segment_width(total: u64, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    let width = total / count
+    if total % count == 0 { return width }
+    width + 1
+}
