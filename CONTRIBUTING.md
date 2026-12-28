@@ -35,7 +35,6 @@ speedups from synthetic caps as guaranteed Internet performance.
 
 ## Publishing
 
-Use conventional commit messages and keep changes small, formatted and verified. Avoid
-unnecessary CI runs; local builds are the default. Do not create a public release or change
+Use conventional commit messages and keep changes small, formatted and verified. Never use CI-skip directives in commit messages. Local builds are the default; do not bypass configured checks. Do not create a public release or change
 repository visibility without explicit approval. See [LICENSE](LICENSE),
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [SECURITY.md](SECURITY.md).

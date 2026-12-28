@@ -1,6 +1,6 @@
 # Third-party dependencies
 
-BAM original source is MIT. This source repository uses the following dependencies as resolved for macOS Apple Silicon; upstream license terms continue to apply. Rune is MIT, and its embedded fonts carry their own upstream notices. The generated BAM mark is an original asset. A future redistributed binary release must include the applicable upstream notices and license texts.
+BAM original source is MIT. This source repository uses the following dependencies as resolved for macOS Apple Silicon; upstream license terms continue to apply. Rune is MIT, and its embedded fonts carry their own upstream notices. The generated BAM mark is an original asset. Distributed app bundles include upstream notices and license texts in Resources/ThirdParty.
 
 | Component | Version | License expression |
 |---|---|---|
