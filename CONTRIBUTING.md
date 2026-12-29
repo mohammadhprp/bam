@@ -2,7 +2,7 @@
 
 ## Local setup
 
-Use macOS 15+, Apple Silicon, pinned Rust 1.99.0 and the checked-in Cargo lockfile.
+Use macOS 15+, Apple Silicon, pinned Rust 1.99.1 and the checked-in Cargo lockfile.
 
 ```sh
 cargo fmt --check

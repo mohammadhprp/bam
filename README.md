@@ -20,7 +20,7 @@ Download the DMG and drag BAM into Applications. Release builds are ad-hoc signe
 
 ## Build
 
-Requires Rust 1.99.0 and the macOS command-line tools.
+Requires Rust 1.99.1 and the macOS command-line tools.
 
 ```sh
 cargo test --locked --release
