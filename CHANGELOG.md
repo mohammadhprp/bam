@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1
+
+- Recover filenames from encoded CDN paths, redirects and safe HTTP response headers, including video extensions.
+- Preserve explicit filenames and reserve detected destinations without overwriting.
+- Native BAM → Check for Updates with stable release discovery, SHA-256 verification and explicit installer handoff.
+- Build and publish verified Apple Silicon DMGs automatically when a matching version tag is pushed.
+
 ## 0.1.0
 
 - Native Rune download dashboard and persistent queue.

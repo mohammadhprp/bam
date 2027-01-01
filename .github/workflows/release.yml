@@ -1,0 +1,52 @@
+name: Release BAM
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: bam-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Validate version and install pinned Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk -F '"' '/^version = /{print $2; exit}' Cargo.toml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          [[ "$(uname -m)" == arm64 ]]
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          cargo --version
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Test release
+        run: |
+          cargo fmt --check
+          cargo test --locked --offline --release
+      - name: Build, sign and verify DMG
+        run: sh scripts/build-release.sh
+      - name: Publish verified release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          dmg="dist/BAM-$version-macos-arm64.dmg"
+          test -f "$dmg"
+          test -f "$dmg.sha256"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to replace published assets.'
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "$dmg" "$dmg.sha256" --verify-tag --title "BAM $version" --notes "Verified Apple Silicon build for macOS 15+. See CHANGELOG.md for changes. Ad-hoc signed, not notarized."

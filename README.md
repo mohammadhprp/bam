@@ -16,7 +16,7 @@ Fast, native downloads for macOS. Built with Rust, Rune and optional Blood kerne
 
 [Get BAM for Apple Silicon](https://github.com/mohammadhprp/bam/releases/latest) — macOS 15+.
 
-Download the DMG and drag BAM into Applications. Release builds are ad-hoc signed, not notarized.
+Download the DMG and drag BAM into Applications. In BAM, use **BAM → Check for Updates…** to check for new stable versions and download a verified installer. Release builds are ad-hoc signed, not notarized; quit and replace BAM through Finder to install.
 
 ## Build
 
