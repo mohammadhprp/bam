@@ -1944,6 +1944,54 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
                 .child(button("Shut down…", true, State::request_shutdown)),
         );
     }
+    // Native menu action reports progress inside the same app without blocking
+    // the transfer UI. Opening the verified DMG requires another explicit click.
+    use crate::update::View as Update;
+    if !matches!(s.updater.view, Update::Idle) {
+        let (message, action) = match &s.updater.view {
+            Update::Idle => unreachable!(),
+            Update::Checking => ("Checking for updates…".to_owned(), None),
+            Update::Current => (
+                format!("BAM {} is up to date.", env!("CARGO_PKG_VERSION")),
+                None,
+            ),
+            Update::Available(r) => (
+                format!("BAM {} is available.", r.version),
+                Some(button("Download update", true, |s| s.updater.download())),
+            ),
+            Update::Downloading => ("Downloading and verifying the update…".to_owned(), None),
+            Update::Ready(r, _) => (
+                format!("BAM {} installer verified.", r.version),
+                Some(button("Open installer…", true, |s| s.updater.open())),
+            ),
+            Update::Opening => ("Verifying and opening installer…".to_owned(), None),
+            Update::Opened => (
+                "Installer opened. Quit BAM and drag the new app to Applications to update."
+                    .to_owned(),
+                None,
+            ),
+            Update::Error(e) => (
+                e.to_string(),
+                Some(button("Try again", false, |s| s.updater.check())),
+            ),
+        };
+        let mut banner = row()
+            .items_center()
+            .gap(8.)
+            .padding(9.)
+            .border(1., c(INK))
+            .child(label(&message, 13., 650., INK).grow(1.).wrap());
+        if let Some(action) = action {
+            banner = banner.child(action);
+        }
+        if !matches!(
+            s.updater.view,
+            Update::Checking | Update::Downloading | Update::Opening
+        ) {
+            banner = banner.child(button("Dismiss", false, |s| s.updater.dismiss()));
+        }
+        root = root.child(banner);
+    }
     if !s.message.is_empty() {
         root = root.child(
             label(

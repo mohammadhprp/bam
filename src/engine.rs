@@ -84,25 +84,7 @@ pub fn validate_url(raw: &str) -> std::result::Result<Url, String> {
     Ok(u)
 }
 pub fn safe_name(u: &Url) -> String {
-    let raw = u
-        .path_segments()
-        .and_then(|mut s| s.next_back())
-        .unwrap_or("");
-    let mut s: String = raw
-        .chars()
-        .take(140)
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if s.trim_matches('.').is_empty() || s.starts_with('.') {
-        s = "download".into()
-    }
-    s
+    crate::filename::suggested(u)
 }
 fn client() -> Result<Client> {
     Client::builder()
@@ -310,6 +292,7 @@ fn transfer<F: Fn(Progress) + Send + Sync>(
     progress: &F,
     dir: &Path,
     traffic: &crate::traffic::Traffic,
+    resolve: &impl Fn(String) -> Option<PathBuf>,
 ) -> Result<PathBuf> {
     if Url::parse(&req.url).is_ok_and(|u| matches!(u.scheme(), "ftp" | "ftps")) {
         let output = dir.join("complete");
@@ -341,6 +324,15 @@ fn transfer<F: Fn(Progress) + Send + Sync>(
     }
     let c = client()?;
     let probe = get(&c, &req.url, Some((0, 0, "")), control)?;
+    let probe_name = if matches!(probe.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+        crate::filename::response_name(
+            &Url::parse(&req.url).map_err(|_| Failure::Rejected)?,
+            probe.url(),
+            probe.headers(),
+        )
+    } else {
+        None
+    };
     let rep = if probe.status() == StatusCode::PARTIAL_CONTENT {
         match (range_header(&probe), strong(&probe)) {
             (Some((0, 0, total)), Some(etag)) if probe.content_length() == Some(1) => {
@@ -463,7 +455,7 @@ fn transfer<F: Fn(Progress) + Send + Sync>(
                 }
                 f.sync_all().map_err(|_| Failure::Disk)?;
                 drop(f);
-                return finalize(req, &output, control);
+                return finalize_named(req, &output, control, probe_name, resolve);
             }
             Err(Failure::Changed) => {
                 for i in 0..4 {
@@ -489,6 +481,11 @@ fn transfer<F: Fn(Progress) + Send + Sync>(
     if r.status() != StatusCode::OK {
         return Err(Failure::Rejected);
     }
+    let name = crate::filename::response_name(
+        &Url::parse(&req.url).map_err(|_| Failure::Rejected)?,
+        r.url(),
+        r.headers(),
+    );
     let total = r.content_length();
     if total.is_some_and(|t| t > MAX_FILE) {
         return Err(Failure::Rejected);
@@ -505,7 +502,24 @@ fn transfer<F: Fn(Progress) + Send + Sync>(
         progress,
         traffic,
     )?;
-    finalize(req, &output, control)
+    finalize_named(req, &output, control, name, resolve)
+}
+fn finalize_named(
+    req: &Request,
+    path: &Path,
+    control: &AtomicU8,
+    name: Option<String>,
+    resolve: &impl Fn(String) -> Option<PathBuf>,
+) -> Result<PathBuf> {
+    check(control)?;
+    let mut resolved = req.clone();
+    if let Some(name) = name {
+        resolved.destination = resolve(name).ok_or(Failure::Disk)?;
+        if resolved.destination.parent() != req.destination.parent() {
+            return Err(Failure::Disk);
+        }
+    }
+    finalize(&resolved, path, control)
 }
 fn finalize(req: &Request, path: &Path, control: &AtomicU8) -> Result<PathBuf> {
     check(control)?;
@@ -534,6 +548,16 @@ pub fn download_limited<F: Fn(Progress) + Send + Sync>(
     progress: F,
     traffic: Arc<crate::traffic::Traffic>,
 ) -> Outcome {
+    let dest = req.destination.clone();
+    download_named(req, control, progress, traffic, move |_| Some(dest.clone()))
+}
+pub fn download_named<F: Fn(Progress) + Send + Sync>(
+    req: Request,
+    control: Arc<AtomicU8>,
+    progress: F,
+    traffic: Arc<crate::traffic::Traffic>,
+    resolve: impl Fn(String) -> Option<PathBuf>,
+) -> Outcome {
     if validate_url(&req.url).is_err() {
         return Outcome::Failed("Invalid download URL".into());
     }
@@ -541,7 +565,7 @@ pub fn download_limited<F: Fn(Progress) + Send + Sync>(
         Ok(x) => x,
         Err(_) => return Outcome::Failed("Cannot create private transfer workspace".into()),
     };
-    match transfer(&req, &control, &progress, &dir, &traffic) {
+    match transfer(&req, &control, &progress, &dir, &traffic, &resolve) {
         Ok(p) => {
             let _ = fs::remove_dir_all(&dir);
             Outcome::Completed(p)
@@ -753,7 +777,7 @@ mod http_fixture {
                 let (a, b) = s.split_once('-')?;
                 Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
             });
-        let selected = range.filter(|_| mode != 1);
+        let selected = range.filter(|_| !matches!(mode, 1 | 5));
         let selected = selected.filter(|(a, b)| a <= b && *b < data.len());
         let (a, z, status, extra) = if let Some((a, b)) = selected {
             ranges.fetch_add(1, Ordering::Relaxed);
@@ -775,8 +799,15 @@ mod http_fixture {
         } else {
             "\"fixed\""
         };
+        let naming = if mode == 4 {
+            "Content-Disposition: attachment; filename*=UTF-8''Fixture%20Video.mp4\r\nContent-Type: video/mp4\r\n"
+        } else if mode == 5 {
+            "Content-Type: video/mp4\r\n"
+        } else {
+            ""
+        };
         let head = format!(
-            "HTTP/1.1 {status}\r\nConnection: close\r\nETag: {etag}\r\nContent-Length: {}\r\n{extra}\r\n",
+            "HTTP/1.1 {status}\r\nConnection: close\r\nETag: {etag}\r\nContent-Length: {}\r\n{extra}{naming}\r\n",
             z - a + 1
         );
         if conn.write_all(head.as_bytes()).is_err() {
@@ -848,6 +879,36 @@ mod http_fixture {
         let outcome = download(req, control, |_| {});
         assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
         assert_eq!(fs::read(p).unwrap(), expected);
+    }
+    #[test]
+    fn response_filename_and_exact_bytes_in_range_and_stream_transfers() {
+        for mode in [4, 5] {
+            let (server, data) = server(mode, 0);
+            let (mut req, dir) = request(&server, 4);
+            req.url = format!("{}/opaque/", server.url.trim_end_matches("/fixture.bin"));
+            req.destination = dir.join("download");
+            let selected = if mode == 4 {
+                "Fixture Video.mp4"
+            } else {
+                "download.mp4"
+            };
+            let expected = dir.join(selected);
+            let dest = expected.clone();
+            let outcome = download_named(
+                req,
+                Arc::new(AtomicU8::new(RUN)),
+                |_| {},
+                Arc::new(crate::traffic::Traffic::new(0)),
+                |name| {
+                    assert_eq!(name, selected);
+                    Some(dest.clone())
+                },
+            );
+            assert!(matches!(outcome, Outcome::Completed(p) if p == expected));
+            assert_eq!(fs::read(expected).unwrap(), *data);
+            assert!(!dir.join("download").exists());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
     #[test]
     fn segmented_and_fallback_byte_integrity() {

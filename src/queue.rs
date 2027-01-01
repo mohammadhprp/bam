@@ -66,6 +66,8 @@ pub struct Job {
     pub connections: Option<usize>,
     #[serde(default)]
     pub identity: Option<crate::removal::FileIdentity>,
+    #[serde(default)]
+    pub auto_name: bool,
     pub url: String,
     pub destination: PathBuf,
     pub status: Status,
@@ -129,6 +131,7 @@ struct Work {
     control: Arc<AtomicU8>,
     latest: Arc<Mutex<Option<Progress>>>,
     result: mpsc::Receiver<FinishedWork>,
+    name_request: mpsc::Receiver<(String, mpsc::Sender<Option<PathBuf>>)>,
 }
 enum WorkflowResult {
     Archive(Result<crate::workflows::ArchiveSummary, crate::workflows::WorkflowError>),
@@ -185,6 +188,7 @@ pub struct State {
     pub destination: TextEdit,
     pub jobs: Vec<Job>,
     pub message: String,
+    pub updater: crate::update::Updater,
     pub tab: usize,
     pub selected: Option<String>,
     pub segments: usize,
@@ -344,6 +348,7 @@ impl State {
             }),
             jobs,
             message: String::new(),
+            updater: crate::update::Updater::new(),
             tab: 0,
             selected,
             segments,
@@ -480,6 +485,7 @@ impl State {
                     peer: peer.to_string(),
                     info_hash: meta.info_hash(),
                 }),
+                auto_name: false,
                 url: String::new(),
                 destination: dest,
                 status: Status::Queued,
@@ -667,10 +673,12 @@ impl State {
                 self.message = "Each file destination must be an existing absolute folder.".into();
                 return false;
             }
-            specs.push((url, name, override_dir));
+            let auto_name =
+                draft.is_none() && mirror.is_none() && matches!(url.scheme(), "http" | "https");
+            specs.push((url, name, override_dir, auto_name));
         }
         let mut created_folder = None;
-        let base = if custom && specs.iter().any(|(_, _, p)| p.is_none()) {
+        let base = if custom && specs.iter().any(|(_, _, p, _)| p.is_none()) {
             if let Some(name) = &self.batch_folder {
                 if let Err(err) = crate::batch_suggestion::validate_name(name) {
                     self.message = err;
@@ -708,13 +716,13 @@ impl State {
             dir
         };
         let mut planned = Vec::with_capacity(specs.len());
-        for (url, name, override_dir) in specs {
+        for (url, name, override_dir, auto_name) in specs {
             match crate::batch_suggestion::allocate_path(
                 override_dir.as_deref().unwrap_or(&base),
                 &name,
                 &mut reserved,
             ) {
-                Ok(dest) => planned.push((url, dest)),
+                Ok(dest) => planned.push((url, dest, auto_name)),
                 Err(err) => {
                     if let Some(p) = created_folder {
                         let _ = fs::remove_dir(p);
@@ -726,7 +734,7 @@ impl State {
         }
         let mut created = Vec::new();
         let count = planned.len();
-        for (url, dest) in planned {
+        for (url, dest, auto_name) in planned {
             let id = uuid::Uuid::new_v4().to_string();
             created.push(id.clone());
             self.jobs.insert(
@@ -739,6 +747,7 @@ impl State {
                     torrent: None,
                     connections: None,
                     identity: None,
+                    auto_name,
                     url: url.into(),
                     destination: dest,
                     status: Status::Queued,
@@ -1100,6 +1109,7 @@ impl State {
                 return true;
             }
             let req = self.jobs[index].request(self.segments);
+            let auto_name = self.jobs[index].auto_name;
             let mirror = self.jobs[index].mirror.clone();
             let torrent = self.jobs[index].torrent.clone();
             let id = self.jobs[index].id.clone();
@@ -1112,6 +1122,7 @@ impl State {
             let cc = control.clone();
             let traffic = self.traffic.clone();
             let (tx, rx) = mpsc::channel();
+            let (name_tx, name_rx) = mpsc::channel();
             thread::spawn(move || {
                 let report = move |p| {
                     if let Ok(mut slot) = lc.lock() {
@@ -1137,6 +1148,26 @@ impl State {
                         &mirror.urls,
                         &mirror.sha256,
                     )
+                } else if auto_name {
+                    let destination = req.destination.clone();
+                    let cancellable = cc.clone();
+                    engine::download_named(req, cc, report, traffic, move |name| {
+                        if destination.file_name().and_then(|n| n.to_str()) == Some(name.as_str()) {
+                            return Some(destination.clone());
+                        }
+                        let (reply, result) = mpsc::channel();
+                        name_tx.send((name, reply)).ok()?;
+                        loop {
+                            if cancellable.load(Ordering::Relaxed) != RUN {
+                                return None;
+                            }
+                            match result.recv_timeout(std::time::Duration::from_millis(100)) {
+                                Ok(path) => return path,
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(_) => return None,
+                            }
+                        }
+                    })
                 } else {
                     engine::download_limited(req, cc, report, traffic)
                 };
@@ -1152,6 +1183,7 @@ impl State {
                     control,
                     latest,
                     result: rx,
+                    name_request: name_rx,
                 },
             );
             changed = true;
@@ -1161,15 +1193,54 @@ impl State {
         }
         changed
     }
+    fn persist_discovered_name(&mut self, id: &str, name: &str) -> Option<PathBuf> {
+        let index = self
+            .jobs
+            .iter()
+            .position(|j| j.id == id && j.auto_name && j.status == Status::Downloading)?;
+        let previous = self.jobs[index].destination.clone();
+        let mut reserved = self
+            .jobs
+            .iter()
+            .filter(|j| j.id != id && j.status != Status::Cancelled)
+            .map(|j| j.destination.clone())
+            .collect();
+        let path =
+            crate::batch_suggestion::allocate_path(previous.parent()?, name, &mut reserved).ok()?;
+        self.jobs[index].destination = path.clone();
+        if !self.save() {
+            self.jobs[index].destination = previous;
+            return None;
+        }
+        Some(path)
+    }
     pub fn tick(&mut self) -> bool {
         let bucket = self.hold_remaining().div_ceil(60);
         let open = self.window_open();
         let mut changed = (bucket != self.hold_bucket)
             | (open != self.window_was_open)
             | self.collect_workflow()
-            | self.collect_control();
+            | self.collect_control()
+            | self.updater.poll();
         self.window_was_open = open;
         self.hold_bucket = bucket;
+        // Reserve and durably persist a server-discovered name *before* the
+        // transfer publishes. This preserves crash recovery and collision checks.
+        let requests = self
+            .work
+            .iter()
+            .filter_map(|(id, work)| {
+                work.name_request
+                    .try_recv()
+                    .ok()
+                    .map(|(name, reply)| (id.clone(), name, reply))
+            })
+            .collect::<Vec<_>>();
+        for (id, name, reply) in requests {
+            let path = self.persist_discovered_name(&id, &name);
+            changed |= path.is_some();
+            let _ = reply.send(path);
+        }
         let mut finished = vec![];
         for j in &mut self.jobs {
             let Some(w) = self.work.get(&j.id) else {
@@ -1866,6 +1937,7 @@ fn demo_jobs() -> Vec<Job> {
         torrent: None,
         connections: None,
         identity: None,
+        auto_name: false,
         url: format!("https://downloads.example.invalid/{name}"),
         destination: PathBuf::from(format!("/Downloads/{name}")),
         status,
@@ -1940,6 +2012,58 @@ https://downloads.example.invalid/DaVinci_Resolve.dmg",
 ",
             );
         assert!(parse_batch(&many, &[]).overflow);
+    }
+    #[test]
+    fn opaque_cdn_queue_and_server_metadata_are_persisted_without_overwrites() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        let dir = std::env::temp_dir().join(format!("bam-name-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        // Simulate the exact opaque URL shape with entirely synthetic content.
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let worker = thread::spawn(move || {
+            let start = Instant::now();
+            while start.elapsed().as_secs() < 10 {
+                if let Ok((mut stream, _)) = socket.accept() {
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .unwrap();
+                    let mut request = [0u8; 2048];
+                    let _ = stream.read(&mut request);
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Type: video/mp4\r\nContent-Disposition: attachment; filename=fixture.mp4\r\nConnection: close\r\n\r\nfixture-data").unwrap();
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let mut state = State::new();
+        state.store = Some(dir.join("queue.json"));
+        state.destination = TextEdit::new(dir.to_str().unwrap());
+        fs::write(dir.join("fixture.mp4"), b"existing").unwrap();
+        assert!(!state.paste_links(&format!(
+            "http://{addr}/token/466978747572652e44656d6f2e31303830702e6d7034/1150/"
+        )));
+        assert_eq!(state.jobs[0].name(), "Fixture.Demo.1080p.mp4");
+        let start = Instant::now();
+        while state.jobs[0].status == Status::Downloading && start.elapsed().as_secs() < 10 {
+            state.tick();
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        worker.join().unwrap();
+        assert_eq!(state.jobs[0].status, Status::Completed);
+        assert_eq!(state.jobs[0].name(), "fixture (1).mp4");
+        assert_eq!(
+            fs::read(dir.join("fixture (1).mp4")).unwrap(),
+            b"fixture-data"
+        );
+        assert_eq!(fs::read(dir.join("fixture.mp4")).unwrap(), b"existing");
+        let saved: Saved =
+            serde_json::from_slice(&fs::read(dir.join("queue.json")).unwrap()).unwrap();
+        assert_eq!(saved.jobs[0].destination, state.jobs[0].destination);
+        assert!(saved.jobs[0].identity.is_some());
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn scheduled_hold_is_durable_and_blocks_starts() {
@@ -2359,6 +2483,7 @@ https://mirror.invalid/file.zip",
                     control: Arc::new(AtomicU8::new(RUN)),
                     latest: Arc::new(Mutex::new(None)),
                     result: rx,
+                    name_request: mpsc::channel().1,
                 },
             );
             let job = s.jobs.iter().find(|j| &j.id == id).unwrap();

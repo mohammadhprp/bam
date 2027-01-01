@@ -1,5 +1,6 @@
 mod batch_suggestion;
 mod engine;
+mod filename;
 mod files;
 mod ftp;
 mod integration;
@@ -14,6 +15,7 @@ mod segment;
 mod torrent;
 mod traffic;
 mod ui;
+mod update;
 mod video_convert;
 mod workflows;
 mod zip_extract;
@@ -51,6 +53,10 @@ fn main() {
         min_size: Some((860., 580.)),
         ..AppSpec::new("BAM", (960., 620.), State::new, ui::view)
     })
+    .menu_item(
+        rune::MenuItem::new("Check for Updates…", |s: &mut State, _| s.updater.check())
+            .id("bam-check-updates"),
+    )
     .on_close_request(|s, _| {
         if s.trashing {
             s.message = "Wait for file removal to finish before closing.".into();
